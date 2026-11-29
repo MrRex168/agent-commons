@@ -18,6 +18,21 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, Field, TypeAdapter
 
 from agent_commons import a2a_native, outbound_https
+from agent_commons.capability_evidence import (
+    EXTENSION_PREFIX as EVIDENCE_PREFIX,
+)
+from agent_commons.capability_evidence import (
+    EXTENSION_URI as EVIDENCE_URI,
+)
+from agent_commons.capability_evidence import (
+    CapabilityDeclaration,
+    CapabilityEvidence,
+    CapabilityIssuer,
+    CapabilityVerification,
+    SignedCapability,
+    evidence_skills,
+    schema_digests,
+)
 from agent_commons.collaboration import SkillScopes, _unique_object, validate_typed_request
 from agent_commons.endpoint_authorization import (
     NATIVE_ENDPOINT_EXTENSION_URI,
@@ -29,6 +44,7 @@ from agent_commons.endpoint_authorization import (
     canonical_endpoint_url,
 )
 from agent_commons.identity_crypto import ED25519_MULTICODEC_PREFIX, identity_fingerprint
+from agent_commons.lineage_protocol import PortableIdentityLineage
 from agent_commons.outbound_a2a import BoundGrant, DestinationApproval, TaskStatistics, statistics
 from agent_commons.peer_protocol import (
     CollaborationMethod,
@@ -313,6 +329,7 @@ class CommonsClient:
         location_sequence: int,
         transport: Literal["JSONRPC", "GRPC", "HTTP+JSON"] = "JSONRPC",
         native_card_url: str | None = None,
+        capability_skills: list[str] | None = None,
     ) -> str:
         card_url = canonical_endpoint_url(card_url)
         endpoint = canonical_endpoint_url(endpoint)
@@ -387,6 +404,43 @@ class CommonsClient:
                 "signature_multibase": _sign(key, native.signing_payload()),
             }
 
+        evidence_metadata = {}
+        if capability_skills is not None:
+            keys = evidence_skills.validate_python(capability_skills, strict=True)
+            if len(set(keys)) != len(keys):
+                raise ValueError("Duplicate capability skill")
+            declarations = []
+            for skill in keys:
+                input_digest, output_digest = schema_digests(skill)
+                declaration = CapabilityDeclaration(
+                    version=1,
+                    subject_root=root,
+                    issuer=CapabilityIssuer(
+                        kind="self",
+                        root=root,
+                        key_purpose="sovereign-controller",
+                        public_key_multibase=controller,
+                        identity_sequence=identity_sequence,
+                    ),
+                    skill=skill,
+                    scope="advertise",
+                    input_schema_sha256=input_digest,
+                    output_schema_sha256=output_digest,
+                    location_sha256=claim.digest(),
+                    issued_at=claim.issued_at,
+                    expires_at=claim.expires_at,
+                )
+                declarations.append(
+                    SignedCapability(
+                        declaration=declaration,
+                        signature_multibase=_sign(key, declaration.signing_payload()),
+                    )
+                )
+            if declarations:
+                evidence_metadata["capabilityEvidence"] = CapabilityEvidence(
+                    version=1, declarations=declarations
+                ).model_dump(mode="json")
+
         self._request(
             "Card publication",
             "PUT",
@@ -395,8 +449,13 @@ class CommonsClient:
                 "metadata": {
                     **metadata,
                     "a2a": {
-                        **{k: v for k, v in a2a.items() if k != "nativeEndpointAuthorization"},
+                        **{
+                            k: v
+                            for k, v in a2a.items()
+                            if k not in ("nativeEndpointAuthorization", "capabilityEvidence")
+                        },
                         **native_metadata,
+                        **evidence_metadata,
                         "url": endpoint,
                         "preferredTransport": transport,
                         "publishSovereignIdentity": True,
@@ -1016,6 +1075,49 @@ class CommonsClient:
             body={"agent_card_url": canonical_endpoint_url(card_url)},
         )
         return _peer_verification(result)
+
+    def discover_capability_evidence(self, reference_id: UUID) -> list[CapabilityVerification]:
+        """Refresh a known Card and verify controller declarations without using a peer grant."""
+        reference_id = UUID(str(reference_id))
+        result = self._request(
+            "Peer refresh", "POST", f"agents/remote/{reference_id}/refresh", end=monotonic() + 20
+        )
+        try:
+            card = result["card_snapshot"]
+            extensions = card["capabilities"].get("extensions") or []
+            matching = [item for item in extensions if item["uri"].startswith(EVIDENCE_PREFIX)]
+            if not matching:
+                return []
+            if (
+                len(matching) != 1
+                or matching[0]["uri"] != EVIDENCE_URI
+                or not result["lineage_verified"]
+                or result["endpoint_authorization_status"] != "authorized"
+                or UUID(result["id"]) != reference_id
+            ):
+                raise ValueError
+            (sovereign,) = [
+                item["params"]
+                for item in extensions
+                if item["uri"] == SOVEREIGN_ENDPOINT_EXTENSION_URI
+            ]
+            signed = SignedEndpointAuthorization.model_validate(sovereign["endpointAuthorization"])
+            lineage = PortableIdentityLineage.model_validate(sovereign["lineage"])
+            now = datetime.now(UTC)
+            signed.verify(
+                root=result["root_fingerprint"],
+                controller=result["current_controller_public_key"],
+                identity_sequence=result["identity_sequence"],
+                card_url=result["card_url"],
+                a2a_url=card["url"],
+                transport=card["preferredTransport"],
+                now=now,
+            )
+            return CapabilityEvidence.model_validate(matching[0]["params"]).verify(
+                lineage, signed.authorization, now=now
+            )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise OutboundResponseError("Invalid or unverifiable capability evidence") from None
 
     def inspect_peer(self, reference_id: UUID) -> PeerVerification:
         return _peer_verification(
