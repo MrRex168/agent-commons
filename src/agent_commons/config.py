@@ -48,6 +48,7 @@ class Settings(BaseSettings):
 
     a2a_native: bool = False
     collaboration_execution: bool = False
+    scoped_authority_issuance: bool = False
     collaboration_skills: dict[UUID, SkillScopes] = Field(default_factory=dict)
 
     a2a_database_grants: bool = False
@@ -67,6 +68,8 @@ class Settings(BaseSettings):
                 raise ValueError("Duplicate configured collaboration skill")
             for scope in scopes:
                 registry.get(scope)
+        if self.scoped_authority_issuance and not self.collaboration_execution:
+            raise ValueError("Scoped issuance requires typed collaboration execution")
         if self.a2a_native and not self.collaboration_execution:
             raise ValueError("Native A2A requires typed collaboration execution")
         if self.collaboration_execution and not (self.a2a_database_grants and self.preview_limits):

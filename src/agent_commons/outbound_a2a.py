@@ -7,8 +7,15 @@ from uuid import UUID
 import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from agent_commons.authority import SCOPED_TOKEN_PREFIX
 from agent_commons.endpoint_authorization import canonical_endpoint_url
-from agent_commons.peer_protocol import IssuedGrant, Root, SkillIssuedGrant, https_audience
+from agent_commons.peer_protocol import (
+    IssuedGrant,
+    Root,
+    ScopedIssuedGrant,
+    SkillIssuedGrant,
+    https_audience,
+)
 
 
 class DestinationApproval(BaseModel):
@@ -59,7 +66,7 @@ class BoundGrant(BaseModel):
 
     destination: DestinationApproval
     home_origin: str
-    grant: SkillIssuedGrant | IssuedGrant
+    grant: ScopedIssuedGrant | SkillIssuedGrant | IssuedGrant
     expires_at: AwareDatetime
     identity_sequence: int = Field(ge=0)
     location_sequence: int = Field(ge=1)
@@ -68,13 +75,18 @@ class BoundGrant(BaseModel):
     @classmethod
     def check_version(cls, data):
         if isinstance(data, dict) and isinstance(grant := data.get("grant"), dict):
-            if "version" in grant or "skills" in grant:
+            if grant.get("version") == 3 or "authority" in grant:
+                ScopedIssuedGrant.model_validate(grant)
+            elif "version" in grant or "skills" in grant:
                 SkillIssuedGrant.model_validate(grant)
         return data
 
     @model_validator(mode="after")
     def matching_grant(self):
-        prefix = "a2c_" if isinstance(self.grant, SkillIssuedGrant) else "a2a_"
+        if isinstance(self.grant, ScopedIssuedGrant):
+            prefix = SCOPED_TOKEN_PREFIX
+        else:
+            prefix = "a2c_" if isinstance(self.grant, SkillIssuedGrant) else "a2a_"
         if (
             self.grant.audience != self.destination.audience
             or self.grant.recipient_agent_id != self.destination.recipient_agent_id
@@ -82,7 +94,7 @@ class BoundGrant(BaseModel):
             or (
                 self.destination.native_card_url is not None
                 and (
-                    not isinstance(self.grant, SkillIssuedGrant)
+                    not isinstance(self.grant, (ScopedIssuedGrant, SkillIssuedGrant))
                     or "a2a/1.0" not in self.grant.scopes
                 )
             )

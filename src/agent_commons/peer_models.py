@@ -11,6 +11,11 @@ from agent_commons.db import Base
 class PeerApproval(Base):
     __tablename__ = "peer_approvals"
     __table_args__ = (
+        sa.CheckConstraint(
+            "authority IS NULL OR (skill_scopes IS NULL AND jsonb_typeof(authority) = 'object' "
+            "AND octet_length(authority::text) <= 1024)",
+            name="ck_peer_approvals_authority",
+        ),
         sa.UniqueConstraint("caller_root", "recipient_agent_id"),
         sa.CheckConstraint("lifetime_hours BETWEEN 1 AND 24", name="ck_peer_grant_lifetime"),
     )
@@ -25,6 +30,7 @@ class PeerApproval(Base):
     recipient_agent_id: Mapped[UUID] = mapped_column(sa.ForeignKey("agents.id", ondelete="CASCADE"))
     scopes: Mapped[list[str]] = mapped_column(JSONB)
     skill_scopes: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
+    authority: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     audience: Mapped[str] = mapped_column(sa.String(500))
     lifetime_hours: Mapped[int]
     issuance_pending: Mapped[bool]
@@ -35,6 +41,13 @@ class PeerApproval(Base):
 
 class PeerGrant(Base):
     __tablename__ = "peer_grants"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "authority IS NULL OR (skill_scopes IS NULL AND jsonb_typeof(authority) = 'object' "
+            "AND octet_length(authority::text) <= 1024)",
+            name="ck_peer_grants_authority",
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     approval_id: Mapped[UUID] = mapped_column(
@@ -42,6 +55,7 @@ class PeerGrant(Base):
     )
     token_digest: Mapped[str] = mapped_column(sa.String(64), unique=True)
     skill_scopes: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
+    authority: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     issued_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
     rate_next_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))

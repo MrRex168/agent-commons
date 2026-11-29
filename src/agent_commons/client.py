@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -18,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, Field, TypeAdapter
 
 from agent_commons import a2a_native, outbound_https
+from agent_commons.authority import SCOPED_TOKEN_PREFIX, ExecutionAuthority, inline_authority
 from agent_commons.capability_evidence import (
     EXTENSION_PREFIX as EVIDENCE_PREFIX,
 )
@@ -51,6 +53,8 @@ from agent_commons.peer_protocol import (
     EnrollmentChallenge,
     IssuedGrant,
     Method,
+    ScopedEnrollmentChallenge,
+    ScopedIssuedGrant,
     SkillEnrollmentChallenge,
     SkillIssuedGrant,
     https_audience,
@@ -501,11 +505,18 @@ class CommonsClient:
         audience: str,
         exchange: Callable[[str, str, dict], dict],
         skills: list[str] | None = None,
+        authority: ExecutionAuthority | None = None,
     ) -> IssuedGrant:
         path = f"peers/{UUID(str(approval_id))}"
         fields = (audience, caller_root, recipient_agent_id, sorted(set(scopes)))
+        if authority is not None and (
+            skills is not None
+            or authority
+            != inline_authority(recipient_agent_id, authority.skill, authority.agreement_sha256)
+        ):
+            raise CommonsError("Specify one exact scoped authority")
         allowed = {"message/send", "tasks/get"}
-        if skills is not None:
+        if skills is not None or authority is not None:
             allowed.update(("tasks/cancel", "tasks/list", "a2a/1.0"))
         if not scopes or not set(scopes) <= allowed:
             raise CommonsError("Specify the expected task method scopes")
@@ -518,11 +529,16 @@ class CommonsClient:
                 raise CommonsError("Specify distinct versioned skill scopes") from None
         response = exchange("Peer challenge", path + "/challenge", {})
         try:
-            challenge = (
-                EnrollmentChallenge.model_validate(response)
-                if skills is None
-                else SkillEnrollmentChallenge.model_validate(response)
-            )
+            if authority is not None:
+                challenge = ScopedEnrollmentChallenge.model_validate(response)
+                if challenge.authority != authority:
+                    raise ValueError
+            else:
+                challenge = (
+                    EnrollmentChallenge.model_validate(response)
+                    if skills is None
+                    else SkillEnrollmentChallenge.model_validate(response)
+                )
             if (
                 isinstance(challenge, SkillEnrollmentChallenge)
                 and sorted(challenge.skills) != skills
@@ -544,23 +560,36 @@ class CommonsClient:
                 raise ValueError
         except ValueError:
             raise CommonsError("Peer challenge did not match the expected approval") from None
-        response = exchange(
-            "Peer redemption",
-            path + "/redeem",
-            {
-                "challenge_id": str(challenge.challenge_id),
-                "signature_multibase": _sign(key, challenge.signing_payload()),
-            },
-        )
+        redemption = {"challenge_id": str(challenge.challenge_id)}
+        payload = challenge.signing_payload()
+        if isinstance(challenge, ScopedEnrollmentChallenge):
+            token = SCOPED_TOKEN_PREFIX + secrets.token_urlsafe(32)
+            digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+            redemption["token_digest"] = digest
+            payload = challenge.redemption_payload(digest)
+        redemption["signature_multibase"] = _sign(key, payload)
+        response = exchange("Peer redemption", path + "/redeem", redemption)
         try:
-            grant = (
-                IssuedGrant.model_validate(response)
-                if skills is None
-                else SkillIssuedGrant.model_validate(response)
-            )
+            if authority is not None:
+                if "token" in response:
+                    raise ValueError
+                grant = ScopedIssuedGrant.model_validate({**response, "token": token})
+                if grant.authority != authority:
+                    raise ValueError
+            else:
+                grant = (
+                    IssuedGrant.model_validate(response)
+                    if skills is None
+                    else SkillIssuedGrant.model_validate(response)
+                )
             if isinstance(grant, SkillIssuedGrant) and sorted(grant.skills) != skills:
                 raise ValueError
-            pattern = r"a2a_[A-Za-z0-9_-]{43}" if skills is None else r"a2c_[A-Za-z0-9_-]{43}"
+            prefix = (
+                SCOPED_TOKEN_PREFIX
+                if authority is not None
+                else ("a2a_" if skills is None else "a2c_")
+            )
+            pattern = prefix + r"[A-Za-z0-9_-]{43}"
             if (
                 (grant.audience, grant.caller_root, grant.recipient_agent_id, sorted(grant.scopes))
                 != fields
@@ -676,11 +705,12 @@ class CommonsClient:
         caller_root: str,
         scopes: list[CollaborationMethod],
         skills: list[str] | None = None,
+        authority: ExecutionAuthority | None = None,
     ) -> BoundGrant:
         """Verify a caller-approved reference and redeem a fresh, endpoint-bound credential."""
         claim = self._verified_destination(destination)
         if destination.native_card_url is not None:
-            if skills is None or "a2a/1.0" not in scopes:
+            if (skills is None and authority is None) or "a2a/1.0" not in scopes:
                 raise CommonsError("Native dispatch requires explicit typed 1.0 enrollment")
             self._verify_native_destination(destination, claim)
         audience = destination.audience
@@ -697,6 +727,7 @@ class CommonsClient:
             audience,
             exchange,
             skills,
+            authority,
         )
         return BoundGrant(
             destination=destination,
@@ -816,6 +847,11 @@ class CommonsClient:
             )
         except (AttributeError, TypeError, ValueError, RecursionError):
             raise TypedTaskError("invalid_input", "Invalid typed task input") from None
+        scope = (
+            {"authority_digest": grant.grant.authority.digest()}
+            if isinstance(grant.grant, ScopedIssuedGrant)
+            else {}
+        )
         params = {
             "message": {
                 "kind": "message",
@@ -828,6 +864,7 @@ class CommonsClient:
                             "skill": skill,
                             "input": data,
                             "deadline": argument["deadline"],
+                            **scope,
                         },
                     }
                 ],
@@ -892,7 +929,7 @@ class CommonsClient:
         end: float | None = None,
     ) -> tuple[EndpointAuthorization, dict]:
         if (
-            not isinstance(grant.grant, SkillIssuedGrant)
+            not isinstance(grant.grant, (ScopedIssuedGrant, SkillIssuedGrant))
             or method not in grant.grant.scopes
             or self.origin != grant.home_origin
         ):
@@ -1011,7 +1048,12 @@ class CommonsClient:
         reference: TypedTaskRef | None = None,
         end: float | None = None,
     ) -> TypedTask:
-        if not isinstance(grant.grant, SkillIssuedGrant) or skill not in grant.grant.skills:
+        skills = (
+            [grant.grant.authority.skill]
+            if isinstance(grant.grant, ScopedIssuedGrant)
+            else (grant.grant.skills if isinstance(grant.grant, SkillIssuedGrant) else [])
+        )
+        if skill not in skills:
             raise TypedTaskError("scope_denied", "Typed grant does not authorize this request")
         end = min(end, monotonic() + 20) if end is not None else monotonic() + 20
         claim, reply = self._typed_rpc(grant, method, params, end=end)

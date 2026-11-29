@@ -6,12 +6,15 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import func, select, text, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from agent_commons.authority import ExecutionAuthority, inline_authority
 from agent_commons.collaboration import SkillScopes, validate_typed_request
 from agent_commons.config import A2ATaskPeer, settings
 from agent_commons.db import SessionLocal, get_db
@@ -24,13 +27,29 @@ from agent_commons.peer_protocol import (
     EnrollmentChallenge,
     IssuedGrant,
     Redemption,
+    ScopedEnrollmentChallenge,
+    ScopedIssuedGrant,
     SkillEnrollmentChallenge,
     SkillIssuedGrant,
 )
 from agent_commons.remote_models import RemoteAgentReference
 from agent_commons.security import hash_api_key
 
-router = APIRouter(prefix="/api/v1/peers", tags=["peer-enrollment"])
+
+class EnrollmentRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def sanitized(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError:
+                raise HTTPException(422, "Invalid peer enrollment request") from None
+
+        return sanitized
+
+
+router = APIRouter(prefix="/api/v1/peers", tags=["peer-enrollment"], route_class=EnrollmentRoute)
 CHALLENGE_TTL = timedelta(minutes=5)
 ROTATION_OVERLAP = timedelta(minutes=5)
 
@@ -63,7 +82,26 @@ def _reference(db: Session, reference_id: UUID, expected_root: str):
     return lineage
 
 
+def scoped_policy(approval: PeerApproval) -> ExecutionAuthority:
+    """Validate configured policy independently of the request and credential."""
+    authority = ExecutionAuthority.model_validate(approval.authority)
+    if authority.skill not in settings.collaboration_skills.get(
+        approval.recipient_agent_id, ()
+    ) or authority != inline_authority(
+        approval.recipient_agent_id, authority.skill, authority.agreement_sha256
+    ):
+        raise ValueError("Scoped execution policy no longer matches approval")
+    return authority
+
+
 def _recheck(db: Session, approval: PeerApproval) -> None:
+    if approval.authority is not None:
+        if not settings.scoped_authority_issuance:
+            raise HTTPException(403, "Scoped issuance unavailable")
+        try:
+            scoped_policy(approval)
+        except ValueError:
+            raise HTTPException(403, "Peer issuance unavailable") from None
     lineage = _reference(db, approval.reference_id, approval.caller_root)
     if (
         lineage.current_public_key_multibase != approval.controller
@@ -91,11 +129,14 @@ def approve_peer(
     scopes: list[CollaborationMethod],
     lifetime_hours: int = 1,
     skills: list[str] | None = None,
+    authority: ExecutionAuthority | None = None,
 ) -> UUID:
     if not settings.a2a_database_grants:
         raise ValueError("Database grant mode must be enabled")
+    if authority is not None and (not settings.scoped_authority_issuance or skills is not None):
+        raise ValueError("Specify only scoped authority with issuance enabled")
     allowed = {"message/send", "tasks/get"}
-    if skills is not None:
+    if skills is not None or authority is not None:
         allowed.add("tasks/cancel")
         if settings.a2a_native:
             allowed.update(("a2a/1.0", "tasks/list"))
@@ -124,6 +165,12 @@ def approve_peer(
             settings.collaboration_skills.get(agent.id, ())
         ):
             raise ValueError("Skills must be distinct and enabled locally for this recipient")
+    if authority is not None and (
+        authority != inline_authority(recipient, authority.skill, authority.agreement_sha256)
+        or authority.skill not in settings.collaboration_skills.get(recipient, ())
+        or "message/send" not in scopes
+    ):
+        raise ValueError("Scoped authority does not match the configured inline policy")
     if approval is None:
         approval = PeerApproval(id=uuid4(), caller_root=expected_root, recipient_agent_id=recipient)
         db.add(approval)
@@ -141,6 +188,7 @@ def approve_peer(
     approval.identity_sequence = lineage.sequence
     approval.scopes = sorted(set(scopes))
     approval.skill_scopes = skills
+    approval.authority = authority.model_dump(mode="json") if authority is not None else None
     approval.lifetime_hours = lifetime_hours
     approval.audience = settings.api_url
     approval.issuance_pending = True
@@ -171,7 +219,7 @@ def change_grant(db: Session, grant_id: UUID, *, rotate: bool) -> UUID:
         if approval.current_grant_id != grant.id or grant.revoked_at or grant.expires_at <= now:
             raise ValueError("Only the current active grant can be rotated")
         _recheck(db, approval)
-        if grant.skill_scopes != approval.skill_scopes:
+        if grant.skill_scopes != approval.skill_scopes or grant.authority != approval.authority:
             raise ValueError("Grant skill permissions changed; operator reapproval is required")
         approval.issuance_pending = True
         _disable_challenge(approval)
@@ -182,6 +230,20 @@ def change_grant(db: Session, grant_id: UUID, *, rotate: bool) -> UUID:
             approval.issuance_pending = False
             _disable_challenge(approval)
     return approval.id
+
+
+def revoke_approval(db: Session, approval_id: UUID) -> None:
+    if not settings.a2a_database_grants:
+        raise ValueError("Database grant mode must be enabled")
+    approval = _locked_approval(db, approval_id)
+    db.execute(
+        update(PeerGrant)
+        .where(PeerGrant.approval_id == approval.id, PeerGrant.revoked_at.is_(None))
+        .values(revoked_at=_now(db))
+    )
+    approval.issuance_pending = False
+    approval.current_grant_id = None
+    _disable_challenge(approval)
 
 
 def require_audience(request: Request) -> None:
@@ -203,13 +265,18 @@ def _challenge(approval: PeerApproval) -> EnrollmentChallenge:
         scopes=approval.scopes,
         expires_at=approval.challenge_expires_at.astimezone(UTC),
     )
+    if approval.authority is not None:
+        return ScopedEnrollmentChallenge(
+            **fields, version=3, authority=ExecutionAuthority.model_validate(approval.authority)
+        )
     if approval.skill_scopes is not None:
         return SkillEnrollmentChallenge(**fields, version=2, skills=approval.skill_scopes)
     return EnrollmentChallenge(**fields)
 
 
 @router.post(
-    "/{approval_id}/challenge", response_model=SkillEnrollmentChallenge | EnrollmentChallenge
+    "/{approval_id}/challenge",
+    response_model=ScopedEnrollmentChallenge | SkillEnrollmentChallenge | EnrollmentChallenge,
 )
 def create_challenge(approval_id: UUID, request: Request, db: Session = Depends(get_db)):
     require_audience(request)
@@ -245,10 +312,19 @@ def redeem(
     now = _now(db)
     if approval.challenge_expires_at <= now:
         raise HTTPException(403, "Enrollment challenge unavailable")
+    challenge = _challenge(approval)
+    scoped = isinstance(challenge, ScopedEnrollmentChallenge)
+    if scoped != ("token_digest" in payload.model_fields_set) or (
+        scoped and payload.token_digest is None
+    ):
+        raise HTTPException(403, "Enrollment signature rejected")
+    signed = (
+        challenge.redemption_payload(payload.token_digest)
+        if scoped
+        else challenge.signing_payload()
+    )
     try:
-        valid = verify_identity_signature(
-            approval.controller, _challenge(approval).signing_payload(), payload.signature_multibase
-        )
+        valid = verify_identity_signature(approval.controller, signed, payload.signature_multibase)
     except ValueError:
         valid = False
     if not valid:
@@ -262,6 +338,7 @@ def redeem(
             or previous.revoked_at
             or previous.expires_at <= now
             or previous.skill_scopes != approval.skill_scopes
+            or previous.authority != approval.authority
         ):
             raise HTTPException(403, "The grant being rotated is unavailable")
         db.execute(
@@ -276,12 +353,13 @@ def redeem(
         previous.expires_at = min(previous.expires_at, now + ROTATION_OVERLAP)
 
     typed = approval.skill_scopes is not None
-    token = ("a2c_" if typed else "a2a_") + secrets.token_urlsafe(32)
+    token = None if scoped else ("a2c_" if typed else "a2a_") + secrets.token_urlsafe(32)
     grant = PeerGrant(
         id=uuid4(),
         approval_id=approval.id,
-        token_digest=hash_api_key(token),
+        token_digest=payload.token_digest if scoped else hash_api_key(token),
         skill_scopes=approval.skill_scopes,
+        authority=approval.authority,
         issued_at=now,
         expires_at=now + timedelta(hours=approval.lifetime_hours),
     )
@@ -296,24 +374,39 @@ def redeem(
         recipient_agent_id=approval.recipient_agent_id,
         scopes=approval.scopes,
         expires_at=grant.expires_at,
-        token=token,
     )
-    result = (
-        SkillIssuedGrant(**fields, version=2, skills=approval.skill_scopes)
-        if typed
-        else IssuedGrant(**fields)
-    )
-    db.commit()
-    return JSONResponse(
-        {**result.model_dump(mode="json"), "token": token}, headers={"Cache-Control": "no-store"}
-    )
+    if scoped:
+        # The client generated the credential. The server only sees the
+        # signed digest during issuance, and never echoes a v3 bearer.
+        result = ScopedIssuedGrant(
+            **fields,
+            token="",
+            version=3,
+            authority=ExecutionAuthority.model_validate(approval.authority),
+        )
+        response = result.model_dump(mode="json", exclude={"token"})
+    else:
+        result = (
+            SkillIssuedGrant(**fields, token=token, version=2, skills=approval.skill_scopes)
+            if typed
+            else IssuedGrant(**fields, token=token)
+        )
+        response = {**result.model_dump(mode="json"), "token": token}
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(403, "Peer issuance unavailable") from None
+    return JSONResponse(response, headers={"Cache-Control": "no-store"})
 
 
 def authenticate_grant(token_digest: str) -> A2ATaskPeer | None:
     return _authenticate_grant(token_digest, typed=False)
 
 
-def _authenticate_grant(token_digest: str, *, typed: bool) -> A2ATaskPeer | None:
+def _authenticate_grant(
+    token_digest: str, *, typed: bool, scoped: bool = False
+) -> A2ATaskPeer | None:
     try:
         with SessionLocal() as db:
             db.execute(text("SET LOCAL statement_timeout = '2s'"))
@@ -322,6 +415,7 @@ def _authenticate_grant(token_digest: str, *, typed: bool) -> A2ATaskPeer | None
                     PeerGrant.id,
                     PeerGrant.expires_at,
                     PeerGrant.skill_scopes,
+                    PeerGrant.authority,
                     PeerApproval.caller_root,
                     PeerApproval.recipient_agent_id,
                     PeerApproval.scopes,
@@ -333,9 +427,11 @@ def _authenticate_grant(token_digest: str, *, typed: bool) -> A2ATaskPeer | None
                     PeerGrant.expires_at > func.clock_timestamp(),
                     PeerApproval.audience == settings.api_url,
                     PeerGrant.skill_scopes.is_not(None)
-                    if typed
+                    if typed and not scoped
                     else PeerGrant.skill_scopes.is_(None),
                     PeerGrant.skill_scopes.is_not_distinct_from(PeerApproval.skill_scopes),
+                    PeerGrant.authority.is_not(None) if scoped else PeerGrant.authority.is_(None),
+                    PeerGrant.authority.is_not_distinct_from(PeerApproval.authority),
                 )
             ).one_or_none()
             if row is None:
@@ -346,7 +442,11 @@ def _authenticate_grant(token_digest: str, *, typed: bool) -> A2ATaskPeer | None
                 caller_root=row.caller_root,
                 recipient_agent_id=row.recipient_agent_id,
                 scopes=set(row.scopes),
-                skill_scopes=row.skill_scopes,
+                skill_scopes=(
+                    [ExecutionAuthority.model_validate(row.authority).skill]
+                    if scoped
+                    else row.skill_scopes
+                ),
                 expires_at=row.expires_at,
             )
     except (SQLAlchemyError, ValidationError):
