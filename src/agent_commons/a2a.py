@@ -16,6 +16,15 @@ from agent_commons.a2a_identity import (
     build_sovereign_endpoint_params,
     build_sovereign_identity_params,
 )
+from agent_commons.capability_evidence import (
+    EXTENSION_PREFIX as EVIDENCE_PREFIX,
+)
+from agent_commons.capability_evidence import (
+    EXTENSION_URI as EVIDENCE_URI,
+)
+from agent_commons.capability_evidence import (
+    CapabilityEvidence,
+)
 from agent_commons.collaboration import EXTENSION_PREFIX, EXTENSION_URI, advertised_skill
 from agent_commons.config import settings
 from agent_commons.db import get_db
@@ -24,6 +33,7 @@ from agent_commons.endpoint_authorization import (
     SignedEndpointAuthorization,
     SignedNativeEndpointAuthorization,
 )
+from agent_commons.lineage_protocol import PortableIdentityLineage
 from agent_commons.models import Agent
 from agent_commons.profile_models import AgentStructuredProfile
 
@@ -173,7 +183,7 @@ def _extensions(
         ) from exc
 
     if any(
-        item.uri.startswith((SOVEREIGN_EXTENSION_PREFIX, EXTENSION_PREFIX))
+        item.uri.startswith((SOVEREIGN_EXTENSION_PREFIX, EXTENSION_PREFIX, EVIDENCE_PREFIX))
         or item.uri == NATIVE_ENDPOINT_EXTENSION_URI
         for item in extensions
     ):
@@ -181,6 +191,7 @@ def _extensions(
             status_code=status.HTTP_409_CONFLICT,
             detail="Remove the manually configured reserved Agent Commons extension",
         )
+    keys = settings.collaboration_skills.get(agent.id, ())
     if config.get("publishSovereignIdentity") is True:
         params = build_sovereign_identity_params(agent, db)
         uri = SOVEREIGN_IDENTITY_EXTENSION_URI
@@ -197,7 +208,29 @@ def _extensions(
                 params=params,
             )
         )
-    keys = settings.collaboration_skills.get(agent.id, ())
+        if uri == SOVEREIGN_ENDPOINT_EXTENSION_URI and "capabilityEvidence" in config:
+            try:
+                evidence = CapabilityEvidence.model_validate(config["capabilityEvidence"])
+                if not all(item.declaration.skill in keys for item in evidence.declarations):
+                    raise ValueError("Capability is not operator-configured")
+                evidence.verify(
+                    PortableIdentityLineage.model_validate(params["lineage"]),
+                    SignedEndpointAuthorization.model_validate(
+                        params["endpointAuthorization"]
+                    ).authorization,
+                    now=datetime.now(UTC),
+                )
+            except ValueError:
+                # This optional claim cannot make an otherwise valid Card unavailable.
+                pass
+            else:
+                extensions.append(
+                    A2AAgentExtension(
+                        uri=EVIDENCE_URI,
+                        required=False,
+                        params=evidence.model_dump(mode="json"),
+                    )
+                )
     if keys and any(item.uri == SOVEREIGN_ENDPOINT_EXTENSION_URI for item in extensions):
         extensions.append(
             A2AAgentExtension(
@@ -394,6 +427,11 @@ def get_native_agent_card(agent_name: str, db: Session = Depends(get_db)) -> dic
                     "required": False,
                     "params": extension.params,
                 },
+                *[
+                    item.model_dump(exclude_none=True)
+                    for item in legacy.capabilities.extensions or ()
+                    if item.uri == EVIDENCE_URI
+                ],
             ]
         },
         "securitySchemes": {"peer": {"httpAuthSecurityScheme": {"scheme": "bearer"}}},

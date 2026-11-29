@@ -19,6 +19,7 @@ from test_remote_agent_resolution import _card, _proof, _root_lineage
 from test_typed_execution import SKILLS, enroll_typed, request, submission
 
 from agent_commons import a2a_native, outbound_https, typed_tasks
+from agent_commons.capability_evidence import EXTENSION_URI
 from agent_commons.client import (
     CommonsClient,
     EndpointVerificationError,
@@ -248,6 +249,7 @@ def test_native_sdk_over_loopback(tmp_path, monkeypatch):
                 endpoint=endpoint,
                 location_sequence=1,
                 native_card_url=native_card,
+                capability_skills=[SKILLS[0]],
             )
         reference = demo.resolve(http, home, atlas, receiver, "nova")
         caller = demo.resolve(http, receiver, nova, home, "atlas")
@@ -321,6 +323,7 @@ def test_native_sdk_over_loopback(tmp_path, monkeypatch):
                 card = await A2ACardResolver(
                     public, receiver.url, demo.card_path("nova") + "/v1"
                 ).get_agent_card()
+            assert any(extension.uri == EXTENSION_URI for extension in card.capabilities.extensions)
             assert card.supported_interfaces[0].protocol_version == "1.0"
             assert card.supported_interfaces[0].url == endpoint
             assert card.security_schemes["peer"].http_auth_security_scheme.scheme == "bearer"
