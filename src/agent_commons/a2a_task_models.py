@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,6 +11,12 @@ from agent_commons.db import Base
 class A2ATask(Base):
     __tablename__ = "a2a_tasks"
     __table_args__ = (
+        CheckConstraint(
+            "(authority_digest IS NULL AND (skill IS NULL OR skill NOT LIKE 'v3:%')) OR "
+            "(authority_digest IS NOT NULL AND authority_digest ~ '^[0-9a-f]{64}$' "
+            "AND skill IS NOT NULL AND skill LIKE 'v3:%' AND grant_id IS NOT NULL)",
+            name="ck_a2a_tasks_authority",
+        ),
         Index("ix_a2a_task_claim", "state", "deadline", "id"),
         Index("ix_a2a_task_owner_updated", "caller_root", "recipient_agent_id", "updated_at", "id"),
         UniqueConstraint(
@@ -38,3 +44,4 @@ class A2ATask(Base):
     deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempt: Mapped[UUID | None]
     grant_id: Mapped[UUID | None]
+    authority_digest: Mapped[str | None] = mapped_column(String(64))

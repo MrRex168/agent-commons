@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agent_commons.authority import inline_authority
 from agent_commons.client import CommonsClient, CommonsError, public_multikey, server_origin
 from agent_commons.identity_crypto import identity_fingerprint
 from agent_commons.outbound_a2a import BoundGrant, DestinationApproval
@@ -174,7 +175,7 @@ def _operator_invite(path: Path) -> None:
 
 def _operator_peer(args) -> None:
     from agent_commons.db import SessionLocal
-    from agent_commons.peer_enrollment import approve_peer, change_grant
+    from agent_commons.peer_enrollment import approve_peer, change_grant, revoke_approval
 
     with SessionLocal.begin() as db:
         if args.command == "peer-approve":
@@ -186,18 +187,35 @@ def _operator_peer(args) -> None:
                 scopes=args.scope,
                 lifetime_hours=args.hours,
                 skills=args.skill,
+                authority=_cli_authority(args),
             )
+        elif args.command == "peer-revoke-approval":
+            revoke_approval(db, args.approval)
         else:
             approval_id = change_grant(db, args.grant, rotate=args.command == "peer-rotate")
-    if args.command == "peer-revoke":
+    if args.command == "peer-revoke-approval":
+        print("Peer approval and its grants revoked.")
+    elif args.command == "peer-revoke":
         print("Peer grant revoked.")
     else:
         print(f"Enrollment approval: {approval_id}")
 
 
+def _cli_authority(args):
+    if args.scoped_skill is None:
+        if args.agreement_sha256 is not None:
+            raise CommonsError("--agreement-sha256 requires --scoped-skill")
+        return None
+    if args.skill is not None:
+        raise CommonsError("Use --scoped-skill without --skill")
+    return inline_authority(args.recipient, args.scoped_skill, args.agreement_sha256)
+
+
 def _enroll_peer(args, directory: int, key: Ed25519PrivateKey, account: LocalAccount) -> None:
     bound_options = (args.reference, args.peer_root, args.peer_controller, args.endpoint)
     options = {"skills": args.skill} if args.skill is not None else {}
+    if (authority := _cli_authority(args)) is not None:
+        options["authority"] = authority
     if any(bound_options) or args.native_card_url:
         if not all(bound_options):
             raise CommonsError("Provide the reference, peer root, controller and endpoint together")
@@ -308,6 +326,8 @@ def _parser() -> argparse.ArgumentParser:
     enroll.add_argument("--endpoint")
     enroll.add_argument("--native-card-url")
     for command in (approve, enroll):
+        command.add_argument("--scoped-skill", help="Opt in to one exact V3 inline skill")
+        command.add_argument("--agreement-sha256", help="Expected optional agreement digest")
         command.add_argument(
             "--skill", action="append", help="Exact typed skill such as analysis.summary@1"
         )
@@ -322,6 +342,8 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("peer-rotate", "peer-revoke"):
         command = commands.add_parser(name)
         command.add_argument("--grant", required=True, type=UUID)
+    revoke = commands.add_parser("peer-revoke-approval", help="Revoke every bearer for an approval")
+    revoke.add_argument("--approval", required=True, type=UUID)
     send = commands.add_parser("task-send", help="Send a Text Statistics task from stdin")
     send.add_argument("--grant", required=True, type=UUID)
     send.add_argument("--message-id")
@@ -339,7 +361,7 @@ def run(args) -> None:
         _operator_invite(args.output)
         return
 
-    if args.command in ("peer-approve", "peer-rotate", "peer-revoke"):
+    if args.command in ("peer-approve", "peer-rotate", "peer-revoke", "peer-revoke-approval"):
         _operator_peer(args)
         return
 

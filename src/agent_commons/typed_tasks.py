@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from pydantic import Field, ValidationError
-from sqlalchemy import delete, func, select, text, tuple_
+from sqlalchemy import delete, func, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -24,6 +24,7 @@ from agent_commons.a2a_tasks import (
     SendConfiguration,
     StrictModel,
 )
+from agent_commons.authority import SCOPED_SKILL_PREFIX, SCOPED_TOKEN_PREFIX
 from agent_commons.collaboration import (
     BUILTIN_EXECUTABLE_SKILLS,
     validate_typed_output,
@@ -31,14 +32,16 @@ from agent_commons.collaboration import (
 )
 from agent_commons.config import settings
 from agent_commons.db import SessionLocal
+from agent_commons.peer_enrollment import scoped_policy
 from agent_commons.peer_models import PeerApproval, PeerGrant
 from agent_commons.preview_limits import consume, consume_grant
+from agent_commons.remote_models import RemoteAgentReference
 
 MAX_ACTIVE = 32
 MAX_WORKING = 4
 CLAIM_LOCK = 0x414332
 ACTIVE = ("submitted", "working")
-TOKEN_PATTERN = re.compile(r"a2c_[A-Za-z0-9_-]{43}")
+TOKEN_PATTERN = re.compile(r"(?:a2c_|a2s_)[A-Za-z0-9_-]{43}")
 
 
 class DataPart(StrictModel):
@@ -68,35 +71,66 @@ def _clock(db: Session) -> datetime:
 
 
 def _grant(db: Session, condition) -> tuple[PeerGrant, PeerApproval] | None:
-    # Lock the approval before locking the grant, matching revoke/reapprove.
+    # Approval, reference (scoped only), grant, then task; operator paths
+    # acquire the same row locks in the same order.
     approval = db.scalar(
         select(PeerApproval)
         .join(PeerGrant, PeerGrant.approval_id == PeerApproval.id)
         .where(condition, PeerApproval.audience == settings.api_url)
         .with_for_update(of=PeerApproval)
     )
-    if approval is None or not approval.skill_scopes:
+    if approval is None or not (approval.skill_scopes or approval.authority is not None):
         return None
+    reference = None
+    if approval.authority is not None:
+        try:
+            scoped_policy(approval)
+        except ValueError:
+            return None
+        reference = db.get(RemoteAgentReference, approval.reference_id, with_for_update=True)
+        if (
+            reference is None
+            or reference.root_fingerprint != approval.caller_root
+            or reference.current_controller_public_key != approval.controller
+            or reference.identity_sequence != approval.identity_sequence
+            or reference.lineage is None
+        ):
+            return None
     grant = db.scalar(
-        select(PeerGrant)
-        .where(
-            condition,
-            PeerGrant.approval_id == approval.id,
-            PeerGrant.revoked_at.is_(None),
-            PeerGrant.expires_at > func.clock_timestamp(),
-            PeerGrant.skill_scopes == approval.skill_scopes,
-        )
-        .with_for_update()
+        select(PeerGrant).where(condition, PeerGrant.approval_id == approval.id).with_for_update()
     )
-    return (grant, approval) if grant is not None else None
+    now = _clock(db)
+    if (
+        grant is None
+        or grant.revoked_at is not None
+        or grant.expires_at <= now
+        or grant.skill_scopes != approval.skill_scopes
+        or grant.authority != approval.authority
+        or (reference is not None and reference.endpoint_status(now) != "authorized")
+    ):
+        return None
+    return grant, approval
+
+
+def _bearer_condition(token: str):
+    scoped = token.startswith(SCOPED_TOKEN_PREFIX)
+    return (PeerGrant.token_digest == hashlib.sha256(token.encode()).hexdigest()) & (
+        PeerGrant.authority.is_not(None) if scoped else PeerGrant.authority.is_(None)
+    )
 
 
 def _enabled(approval: PeerApproval, key: str) -> bool:
+    if approval.authority is not None:
+        return key == scoped_policy(approval).skill
     return (
         key in BUILTIN_EXECUTABLE_SKILLS
         and key in (approval.skill_scopes or ())
         and key in settings.collaboration_skills.get(approval.recipient_agent_id, ())
     )
+
+
+def _skill(task: A2ATask) -> str:
+    return task.skill.removeprefix(SCOPED_SKILL_PREFIX) if task.authority_digest else task.skill
 
 
 def _task_result(task: A2ATask, state: str, artifact: dict | None = None) -> dict:
@@ -110,7 +144,7 @@ def _task_result(task: A2ATask, state: str, artifact: dict | None = None) -> dic
         result["artifacts"] = [
             {
                 "artifactId": str(task.id),
-                "name": task.skill,
+                "name": _skill(task),
                 "parts": [{"kind": "data", "data": artifact}],
             }
         ]
@@ -136,15 +170,33 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
     ):
         raise RPCError(-32602, "Typed tasks use asynchronous JSON output")
     data = params.message.parts[0].data
-    if set(data) != {"skill", "deadline", "input"}:
+    fields = {"skill", "deadline", "input"}
+    authority_digest = None
+    if approval.authority is not None:
+        authority_digest = scoped_policy(approval).digest()
+        fields.add("authority_digest")
+        if data.get("authority_digest") != authority_digest:
+            raise HTTPException(403, "Typed task is not authorized")
+    if set(data) != fields:
         raise RPCError(-32602, "Invalid typed task")
     now = _clock(db)
     command = json.dumps(
-        {**data, "message_id": params.message.messageId}, ensure_ascii=False, separators=(",", ":")
+        {
+            **{key: data[key] for key in ("skill", "deadline", "input")},
+            "message_id": params.message.messageId,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
     ).encode()
     # Replays must be comparable after their deadline. Fresh admission checks
     # the real clock below, after the existing reservation has been found.
     request, digest = validate_typed_request(command, now=now, check_deadline=False)
+    stored_skill = request.skill
+    if authority_digest is not None:
+        stored_skill = SCOPED_SKILL_PREFIX + request.skill
+        digest = hashlib.sha256(
+            f"agent-commons/typed-task/v3\n{authority_digest}\n{digest}".encode("ascii")
+        ).hexdigest()
     if not _enabled(approval, request.skill):
         raise HTTPException(403, "Typed task is not authorized")
     db.execute(delete(A2ATask).where(A2ATask.expires_at <= now))
@@ -156,8 +208,14 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
         )
     )
     if existing is not None:
-        if existing.skill != request.skill or existing.request_digest != digest:
+        if (
+            existing.skill != stored_skill
+            or existing.authority_digest != authority_digest
+            or existing.request_digest != digest
+        ):
             raise RPCError(-32010, "messageId was used for different task content")
+        if authority_digest is not None and "tasks/get" not in approval.scopes:
+            raise HTTPException(403, "Credential is not authorized to retrieve the task")
         return existing.result
     # Use the same bounded validation for the initial reservation and the worker.
     validate_typed_request(command, now=now)
@@ -176,7 +234,8 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
         message_id=request.message_id,
         request_digest=digest,
         expires_at=now + TASK_RETENTION,
-        skill=request.skill,
+        skill=stored_skill,
+        authority_digest=authority_digest,
         state="submitted",
         task_input=request.input,
         deadline=request.deadline,
@@ -200,11 +259,22 @@ class ListParams(StrictModel):
 
 
 def _owned_tasks(approval: PeerApproval):
+    if approval.authority is None:
+        membership = (
+            A2ATask.authority_digest.is_(None),
+            A2ATask.skill.in_(approval.skill_scopes),
+        )
+    else:
+        authority = scoped_policy(approval)
+        membership = (
+            A2ATask.authority_digest == authority.digest(),
+            A2ATask.skill == SCOPED_SKILL_PREFIX + authority.skill,
+        )
     return select(A2ATask).where(
         A2ATask.caller_root == approval.caller_root,
         A2ATask.recipient_agent_id == approval.recipient_agent_id,
         A2ATask.expires_at > func.clock_timestamp(),
-        A2ATask.skill.in_(approval.skill_scopes),
+        *membership,
     )
 
 
@@ -268,9 +338,7 @@ def charge_invalid(token: str) -> None:
     try:
         with SessionLocal.begin() as db:
             _limits(db)
-            matched = _grant(
-                db, PeerGrant.token_digest == hashlib.sha256(token.encode()).hexdigest()
-            )
+            matched = _grant(db, _bearer_condition(token))
             if matched is None:
                 raise HTTPException(401, "Invalid A2A peer credential")
             consume_grant(
@@ -293,9 +361,7 @@ def dispatch(token: str, rpc: RPCRequest, *, native: bool = False) -> dict:
             # and unique ownership/message namespace across both paths.
             if rpc.method in ("message/send", "tasks/cancel"):
                 db.execute(text("LOCK TABLE a2a_tasks IN SHARE ROW EXCLUSIVE MODE"))
-            matched = _grant(
-                db, PeerGrant.token_digest == hashlib.sha256(token.encode()).hexdigest()
-            )
+            matched = _grant(db, _bearer_condition(token))
             if matched is None:
                 raise HTTPException(401, "Invalid A2A peer credential")
             grant, approval = matched
@@ -344,6 +410,7 @@ class Claim:
     skill: str
     data: dict
     deadline: datetime
+    scoped: bool = False
 
 
 def claim() -> Claim | None:
@@ -382,7 +449,14 @@ def claim() -> Claim | None:
         task.attempt = uuid4()
         task.state = "working"
         task.result = _task_result(task, "working")
-        return Claim(task.id, task.attempt, task.skill, task.task_input, task.deadline)
+        return Claim(
+            task.id,
+            task.attempt,
+            _skill(task),
+            task.task_input,
+            task.deadline,
+            scoped=task.authority_digest is not None,
+        )
 
 
 def _authorized_start(db: Session, task: A2ATask, matched) -> bool:
@@ -392,11 +466,21 @@ def _authorized_start(db: Session, task: A2ATask, matched) -> bool:
     if matched is not None:
         grant, approval = matched
         if (
-            _enabled(approval, task.skill)
+            _enabled(approval, _skill(task))
+            and task.authority_digest
+            == (scoped_policy(approval).digest() if approval.authority is not None else None)
             and task.caller_root == approval.caller_root
             and task.recipient_agent_id == approval.recipient_agent_id
             and "message/send" in approval.scopes
             and task.deadline <= grant.expires_at
+            and (
+                approval.authority is None
+                or db.scalar(
+                    select(RemoteAgentReference.location_expires_at > func.clock_timestamp()).where(
+                        RemoteAgentReference.id == approval.reference_id
+                    )
+                )
+            )
         ):
             return True
     _terminal(task, "rejected")
@@ -424,6 +508,8 @@ def authorize_start(claimed: Claim) -> bool:
 
 
 def current(claimed: Claim) -> bool:
+    if claimed.scoped:
+        return authorize_start(claimed)
     with SessionLocal.begin() as db:
         _limits(db)
         return db.scalar(select(A2ATask.id).where(*_working(claimed))) is not None
@@ -433,16 +519,50 @@ def finish(claimed: Claim, artifact: dict | None) -> bool:
     with SessionLocal.begin() as db:
         _limits(db)
         db.execute(text("LOCK TABLE a2a_tasks IN ROW EXCLUSIVE MODE"))
+        provenance = db.execute(
+            select(A2ATask.grant_id, A2ATask.authority_digest).where(*_working(claimed))
+        ).one_or_none()
+        if provenance is None:
+            return False
+        scoped = provenance.authority_digest is not None
+        matched = _grant(db, PeerGrant.id == provenance.grant_id) if scoped else None
         task = db.scalar(select(A2ATask).where(*_working(claimed)).with_for_update())
         if task is None:
             return False
+        if scoped and not _authorized_start(db, task, matched):
+            return False
         if artifact is not None:
             try:
-                artifact = validate_typed_output(task.skill, artifact)
+                artifact = validate_typed_output(_skill(task), artifact)
             except (ValueError, TypeError):
                 artifact = None
         if artifact is None or task.deadline <= _clock(db):
             _terminal(task, "failed")
+        elif scoped:
+            grant, approval = matched
+            # Use database wall time in the final state change, under the same
+            # locks as revocation and reference progression.
+            written = db.execute(
+                update(A2ATask)
+                .where(
+                    *_working(claimed),
+                    A2ATask.deadline > func.clock_timestamp(),
+                    func.clock_timestamp() < grant.expires_at,
+                    select(RemoteAgentReference.location_expires_at)
+                    .where(RemoteAgentReference.id == approval.reference_id)
+                    .scalar_subquery()
+                    > func.clock_timestamp(),
+                )
+                .values(
+                    state="completed",
+                    result=_task_result(task, "completed", artifact),
+                    task_input=None,
+                    attempt=None,
+                )
+            ).rowcount
+            if not written:
+                _terminal(task, "failed")
+                return False
         else:
             _terminal(task, "completed", artifact)
         return True

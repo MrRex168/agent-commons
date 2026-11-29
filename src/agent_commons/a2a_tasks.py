@@ -20,6 +20,7 @@ from sqlalchemy.exc import DBAPIError
 from starlette.requests import ClientDisconnect
 
 from agent_commons.a2a_task_models import A2ATask
+from agent_commons.authority import SCOPED_TOKEN_PREFIX
 from agent_commons.config import A2ATaskPeer, settings
 from agent_commons.db import SessionLocal
 from agent_commons.models import Agent
@@ -318,7 +319,10 @@ async def run_a2a_task(request: Request) -> dict | JSONResponse:
             try:
                 if (
                     await run_in_threadpool(
-                        _authenticate_grant, hashlib.sha256(token.encode()).hexdigest(), typed=True
+                        _authenticate_grant,
+                        hashlib.sha256(token.encode()).hexdigest(),
+                        typed=True,
+                        scoped=token.startswith(SCOPED_TOKEN_PREFIX),
                     )
                     is None
                 ):
