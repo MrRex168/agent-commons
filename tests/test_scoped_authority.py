@@ -610,3 +610,113 @@ def test_wrong_controller_and_malformed_redemption_do_not_issue_or_echo(scoped):
             )
             == 1
         )
+
+
+def test_approval_revocation_blocks_enrollment_until_reapproved(scoped):
+    http, grant, approval, approve, key, _ = scoped
+    challenge_path = _path(approval, "challenge")
+    redeem_path = _path(approval, "redeem")
+    with SessionLocal.begin() as db:
+        change_grant(db, grant.grant_id, rotate=True)
+    pending = http.post(challenge_path)
+    assert pending.status_code == 200
+    challenge = ScopedEnrollmentChallenge.model_validate(pending.json())
+    digest = sha256(("a2s_" + secrets.token_urlsafe(32)).encode()).hexdigest()
+    redemption = {
+        "challenge_id": str(challenge.challenge_id),
+        "signature_multibase": _sign(key, challenge.redemption_payload(digest)),
+        "token_digest": digest,
+    }
+
+    with SessionLocal.begin() as db:
+        revoke_approval(db, approval)
+    assert http.post(challenge_path).status_code == 403
+    assert http.post(redeem_path, json=redemption).status_code == 403
+    with SessionLocal() as db:
+        assert db.scalar(select(PeerGrant.id).where(PeerGrant.token_digest == digest)) is None
+        assert not db.get(PeerApproval, approval).issuance_pending
+    with SessionLocal.begin() as db, pytest.raises(ValueError, match="current active grant"):
+        change_grant(db, grant.grant_id, rotate=True)
+
+    assert approve() == approval
+    replacement = issue(http, approval, key)
+    assert replacement.grant_id != grant.grant_id
+    assert replacement.authority == grant.authority
+    assert http.post(redeem_path, json=redemption).status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("method", "native"),
+    [("tasks/get", False), ("tasks/get", True), ("tasks/list", True)],
+)
+@pytest.mark.parametrize("winner", ["read", "revocation"])
+def test_scoped_read_revocation_order(scoped, monkeypatch, method, native, winner):
+    http, grant, approval, *_ = scoped
+    task = reserve(scoped)
+    assert typed_tasks.finish(typed_tasks.claim(), ARTIFACT)
+    params = {"id": task["id"]} if method == "tasks/get" else {"includeArtifacts": True}
+    body = request(method, params)
+
+    before_dispatch = Event()
+    read_locked = Event()
+    read_committed = Event()
+    allow_dispatch = Event()
+    allow_commit = Event()
+    allow_response = Event()
+    dispatch = typed_tasks.dispatch
+
+    def coordinated_dispatch(*args, **kwargs):
+        # Entered after HTTP pre-authentication, before authoritative authorization.
+        before_dispatch.set()
+        assert allow_dispatch.wait(5)
+        result = dispatch(*args, **kwargs)
+        read_committed.set()
+        assert allow_response.wait(5)
+        return result
+
+    if winner == "read":
+        name = "_list_tasks" if method == "tasks/list" else "_read_or_cancel"
+        read = getattr(typed_tasks, name)
+
+        def coordinated_read(*args, **kwargs):
+            result = read(*args, **kwargs)
+            read_locked.set()
+            assert allow_commit.wait(5)
+            return result
+
+        monkeypatch.setattr(typed_tasks, name, coordinated_read)
+    monkeypatch.setattr(typed_tasks, "dispatch", coordinated_dispatch)
+
+    with ThreadPoolExecutor(1) as pool:
+        response = pool.submit(send_scoped, http, grant, body, native=native)
+        try:
+            assert before_dispatch.wait(5)
+            if winner == "read":
+                allow_dispatch.set()
+                assert read_locked.wait(5)
+                # Verify the read transaction actually holds the operator's lock.
+                # NOWAIT checks this in an independent session without a scheduling delay.
+                with pytest.raises(OperationalError) as locked, SessionLocal.begin() as db:
+                    db.get(PeerApproval, approval, with_for_update={"nowait": True})
+                assert locked.value.orig.sqlstate == "55P03"
+                allow_commit.set()
+                assert read_committed.wait(5)
+            with SessionLocal.begin() as db:
+                revoke_approval(db, approval)
+        finally:
+            allow_dispatch.set()
+            allow_commit.set()
+            allow_response.set()
+        first = response.result(timeout=5)
+
+    if winner == "read":
+        assert first.status_code == 200
+        result = first.json()["result"]
+        if method == "tasks/list":
+            assert result["totalSize"] == 1
+            result = result["tasks"][0]
+        assert result["id"] == task["id"] and result["artifacts"]
+    else:
+        assert first.status_code == 401 and "result" not in first.json()
+    after = send_scoped(http, grant, body, native=native)
+    assert after.status_code == 401 and "result" not in after.json()
