@@ -45,3 +45,4 @@ class A2ATask(Base):
     attempt: Mapped[UUID | None]
     grant_id: Mapped[UUID | None]
     authority_digest: Mapped[str | None] = mapped_column(String(64))
+    receipt_candidate: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))

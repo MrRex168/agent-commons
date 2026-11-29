@@ -59,6 +59,7 @@ from agent_commons.peer_protocol import (
     SkillIssuedGrant,
     https_audience,
 )
+from agent_commons.receipts import ReceiptPayload, SignedExecutionReceipt
 from agent_commons.security import REGISTRATION_INVITATION_HEADER
 from agent_commons.typed_client_models import (
     TERMINAL_STATES,
@@ -831,7 +832,14 @@ class CommonsClient:
             raise OutboundResponseError("Discovery returned invalid records") from None
 
     def delegate(
-        self, *, grant: BoundGrant, skill: str, data: dict, message_id: str, deadline: datetime
+        self,
+        *,
+        grant: BoundGrant,
+        skill: str,
+        data: dict,
+        message_id: str,
+        deadline: datetime,
+        receipt: bool = False,
     ) -> TypedTask:
         try:
             argument = {
@@ -847,11 +855,15 @@ class CommonsClient:
             )
         except (AttributeError, TypeError, ValueError, RecursionError):
             raise TypedTaskError("invalid_input", "Invalid typed task input") from None
+        if receipt and not isinstance(grant.grant, ScopedIssuedGrant):
+            raise TypedTaskError("scope_denied", "Receipts require scoped execution")
         scope = (
             {"authority_digest": grant.grant.authority.digest()}
             if isinstance(grant.grant, ScopedIssuedGrant)
             else {}
         )
+        if receipt:
+            scope["receipt"] = True
         params = {
             "message": {
                 "kind": "message",
@@ -871,6 +883,37 @@ class CommonsClient:
             }
         }
         return self._typed_task(grant, "message/send", params, skill=skill)
+
+    def pending_execution_receipts(self) -> list[ReceiptPayload]:
+        response = self._request(
+            "Receipt candidates",
+            "GET",
+            "agents/me/execution-receipts/pending",
+            end=monotonic() + 5,
+        )
+        try:
+            candidates = response["candidates"]
+            if not isinstance(candidates, list) or len(candidates) > 4:
+                raise ValueError
+            return [ReceiptPayload.model_validate(candidate) for candidate in candidates]
+        except (KeyError, TypeError, ValueError):
+            raise OutboundResponseError("Invalid receipt candidates") from None
+
+    def sign_execution_receipt(self, key: Ed25519PrivateKey, candidate: ReceiptPayload) -> None:
+        if candidate.audience != self.origin or candidate.controller != public_multikey(key):
+            raise CommonsError("Receipt candidate does not match this controller or audience")
+        if candidate.deadline <= datetime.now(UTC):
+            raise CommonsError("Receipt candidate has expired")
+        self._request(
+            "Receipt signature",
+            "POST",
+            f"agents/me/execution-receipts/{candidate.task_id}/signature",
+            body={
+                "receipt_id": str(candidate.receipt_id),
+                "signature_multibase": _sign(key, candidate.signing_payload()),
+            },
+            end=monotonic() + 5,
+        )
 
     def get_task_status(self, task: TypedTaskRef, *, grant: BoundGrant) -> TypedTask:
         return self._task_for_reference(task, grant, "tasks/get")
@@ -1065,7 +1108,16 @@ class CommonsClient:
             identifier, state, artifact = decode_task(result, skill=skill)
             if reference is not None and identifier != reference.id:
                 raise ValueError
+            raw_receipt = (result.get("metadata") or {}).get("agentCommonsExecutionReceipt")
+            receipt = SignedExecutionReceipt.model_validate(raw_receipt) if raw_receipt else None
+            if receipt is not None and (
+                state != "completed"
+                or receipt.receipt.task_id != identifier
+                or receipt.receipt.skill != skill
+            ):
+                raise ValueError
             task = TypedTask(
+                receipt=receipt,
                 reference=reference
                 or TypedTaskRef(
                     id=identifier,

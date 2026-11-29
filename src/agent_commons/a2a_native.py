@@ -142,7 +142,13 @@ def decode_result(method: str, result: dict, *, skill: str) -> dict:
         task = result["task"]
     else:
         task = result
-    if not isinstance(task, dict) or set(task) - {"id", "contextId", "status", "artifacts"}:
+    if not isinstance(task, dict) or set(task) - {
+        "id",
+        "contextId",
+        "status",
+        "artifacts",
+        "metadata",
+    }:
         raise ValueError("Unsupported native task response")
     status = task["status"]
     state = status["state"]
