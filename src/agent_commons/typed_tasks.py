@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -32,15 +32,27 @@ from agent_commons.collaboration import (
 )
 from agent_commons.config import settings
 from agent_commons.db import SessionLocal
+from agent_commons.identity_crypto import verify_identity_signature
 from agent_commons.peer_enrollment import scoped_policy
 from agent_commons.peer_models import PeerApproval, PeerGrant
 from agent_commons.preview_limits import consume, consume_grant
+from agent_commons.receipts import (
+    ReceiptPayload,
+    ReceiptSignature,
+    SignedExecutionReceipt,
+    receipt_data_digest,
+)
 from agent_commons.remote_models import RemoteAgentReference
+from agent_commons.rotation_models import AgentIdentityKeyState
 
 MAX_ACTIVE = 32
 MAX_WORKING = 4
 CLAIM_LOCK = 0x414332
-ACTIVE = ("submitted", "working")
+RECEIPT_QUEUE = "receipt-queued"
+RECEIPT_WORK = "receipt-work"
+RECEIPT_SIGNING = "receipt-signing"
+ACTIVE = ("submitted", "working", RECEIPT_QUEUE, RECEIPT_WORK, RECEIPT_SIGNING)
+WORKING = ("working", RECEIPT_WORK)
 TOKEN_PATTERN = re.compile(r"(?:a2c_|a2s_)[A-Za-z0-9_-]{43}")
 
 
@@ -156,6 +168,7 @@ def _terminal(task: A2ATask, state: str, artifact: dict | None = None) -> None:
     task.result = _task_result(task, state, artifact)
     task.task_input = None
     task.attempt = None
+    task.receipt_candidate = None
 
 
 def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object) -> dict:
@@ -177,6 +190,11 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
         fields.add("authority_digest")
         if data.get("authority_digest") != authority_digest:
             raise HTTPException(403, "Typed task is not authorized")
+    receipt_enabled = "receipt" in data
+    if receipt_enabled:
+        if authority_digest is None or data["receipt"] is not True:
+            raise RPCError(-32602, "Receipts require explicit scoped execution")
+        fields.add("receipt")
     if set(data) != fields:
         raise RPCError(-32602, "Invalid typed task")
     now = _clock(db)
@@ -197,6 +215,8 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
         digest = hashlib.sha256(
             f"agent-commons/typed-task/v3\n{authority_digest}\n{digest}".encode("ascii")
         ).hexdigest()
+    if receipt_enabled:
+        digest = hashlib.sha256(f"agent-commons/receipt-task/v1\n{digest}".encode()).hexdigest()
     if not _enabled(approval, request.skill):
         raise HTTPException(403, "Typed task is not authorized")
     db.execute(delete(A2ATask).where(A2ATask.expires_at <= now))
@@ -217,6 +237,11 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
         if authority_digest is not None and "tasks/get" not in approval.scopes:
             raise HTTPException(403, "Credential is not authorized to retrieve the task")
         return existing.result
+    if receipt_enabled and (
+        not settings.execution_receipts
+        or db.get(AgentIdentityKeyState, approval.recipient_agent_id) is None
+    ):
+        raise HTTPException(403, "Receipt execution is unavailable")
     # Use the same bounded validation for the initial reservation and the worker.
     validate_typed_request(command, now=now)
     if request.deadline > grant.expires_at:
@@ -236,7 +261,7 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
         expires_at=now + TASK_RETENTION,
         skill=stored_skill,
         authority_digest=authority_digest,
-        state="submitted",
+        state=RECEIPT_QUEUE if receipt_enabled else "submitted",
         task_input=request.input,
         deadline=request.deadline,
         grant_id=grant.id,
@@ -284,7 +309,11 @@ def _list_tasks(db: Session, approval: PeerApproval, raw: object) -> dict:
     if params.contextId:
         query = query.where(A2ATask.id == UUID(params.contextId))
     if params.status:
-        query = query.where(A2ATask.state == params.status)
+        states = {
+            "submitted": ("submitted", RECEIPT_QUEUE),
+            "working": WORKING + (RECEIPT_SIGNING,),
+        }.get(params.status, (params.status,))
+        query = query.where(A2ATask.state.in_(states))
     if params.statusTimestampAfter:
         boundary = datetime.fromisoformat(params.statusTimestampAfter)
         if boundary.utcoffset() is None:
@@ -307,7 +336,7 @@ def _list_tasks(db: Session, approval: PeerApproval, raw: object) -> dict:
         result = {
             key: value
             for key, value in row.result.items()
-            if key != "artifacts" or params.includeArtifacts
+            if key not in ("artifacts", "metadata") or params.includeArtifacts
         }
         result["status"] = {**result["status"], "timestamp": row.updated_at.isoformat()}
         tasks.append(result)
@@ -420,11 +449,18 @@ def claim() -> Claim | None:
         if not db.scalar(select(func.pg_try_advisory_xact_lock(CLAIM_LOCK))):
             return None
         if (
-            db.scalar(select(func.count()).select_from(A2ATask).where(A2ATask.state == "working"))
+            db.scalar(
+                select(func.count())
+                .select_from(A2ATask)
+                .where(A2ATask.state.in_(WORKING + (RECEIPT_SIGNING,)))
+            )
             >= MAX_WORKING
         ):
             return None
-        eligible = (A2ATask.state == "submitted", A2ATask.deadline > func.clock_timestamp())
+        eligible = (
+            A2ATask.state.in_(("submitted", RECEIPT_QUEUE)),
+            A2ATask.deadline > func.clock_timestamp(),
+        )
         candidate = db.execute(
             select(A2ATask.id, A2ATask.grant_id)
             .where(*eligible)
@@ -447,7 +483,7 @@ def claim() -> Claim | None:
         if not _authorized_start(db, task, matched):
             return None
         task.attempt = uuid4()
-        task.state = "working"
+        task.state = RECEIPT_WORK if task.state == RECEIPT_QUEUE else "working"
         task.result = _task_result(task, "working")
         return Claim(
             task.id,
@@ -491,7 +527,7 @@ def _working(claimed: Claim):
     return (
         A2ATask.id == claimed.id,
         A2ATask.attempt == claimed.attempt,
-        A2ATask.state == "working",
+        A2ATask.state.in_(WORKING),
     )
 
 
@@ -538,34 +574,147 @@ def finish(claimed: Claim, artifact: dict | None) -> bool:
                 artifact = None
         if artifact is None or task.deadline <= _clock(db):
             _terminal(task, "failed")
+        elif task.state == RECEIPT_WORK:
+            return _stage_receipt(db, task, artifact, matched)
         elif scoped:
-            grant, approval = matched
-            # Use database wall time in the final state change, under the same
-            # locks as revocation and reference progression.
-            written = db.execute(
-                update(A2ATask)
-                .where(
-                    *_working(claimed),
-                    A2ATask.deadline > func.clock_timestamp(),
-                    func.clock_timestamp() < grant.expires_at,
-                    select(RemoteAgentReference.location_expires_at)
-                    .where(RemoteAgentReference.id == approval.reference_id)
-                    .scalar_subquery()
-                    > func.clock_timestamp(),
-                )
-                .values(
-                    state="completed",
-                    result=_task_result(task, "completed", artifact),
-                    task_input=None,
-                    attempt=None,
-                )
-            ).rowcount
-            if not written:
-                _terminal(task, "failed")
-                return False
+            return _publish_scoped(db, task, artifact, matched)
         else:
             _terminal(task, "completed", artifact)
         return True
+
+
+def _stage_receipt(db: Session, task: A2ATask, artifact: dict, matched) -> bool:
+    _, approval = matched
+    authority = scoped_policy(approval)
+    executor = db.get(AgentIdentityKeyState, task.recipient_agent_id, with_for_update=True)
+    now = _clock(db)
+    if executor is None or now >= task.deadline:
+        _terminal(task, "failed")
+        return False
+    receipt = ReceiptPayload(
+        version=1,
+        receipt_id=uuid4(),
+        task_id=task.id,
+        attempt=task.attempt,
+        message_id=task.message_id,
+        caller_root=task.caller_root,
+        executor_root=executor.root_fingerprint,
+        controller=executor.current_public_key_multibase,
+        identity_sequence=executor.sequence,
+        audience=approval.audience,
+        skill=authority.skill,
+        input_schema_sha256=authority.input_schema_sha256,
+        output_schema_sha256=authority.output_schema_sha256,
+        authority_sha256=task.authority_digest,
+        grant_id=task.grant_id,
+        agreement_sha256=authority.agreement_sha256,
+        input_sha256=receipt_data_digest(authority.skill, task.task_input),
+        output_sha256=receipt_data_digest(authority.skill, artifact, output=True),
+        outcome="completed",
+        started_at=task.updated_at.astimezone(UTC),
+        prepared_at=now.astimezone(UTC),
+        deadline=task.deadline.astimezone(UTC),
+    )
+    task.receipt_candidate = {"receipt": receipt.model_dump(mode="json"), "output": artifact}
+    task.state = RECEIPT_SIGNING
+    task.task_input = None
+    return True
+
+
+def _publish_scoped(
+    db: Session,
+    task: A2ATask,
+    artifact: dict,
+    matched,
+    receipt: SignedExecutionReceipt | None = None,
+) -> bool:
+    grant, approval = matched
+    result = _task_result(task, "completed", artifact)
+    if receipt is not None:
+        result["metadata"] = {"agentCommonsExecutionReceipt": receipt.model_dump(mode="json")}
+    written = db.execute(
+        update(A2ATask)
+        .where(
+            A2ATask.id == task.id,
+            A2ATask.state == task.state,
+            A2ATask.attempt == task.attempt,
+            A2ATask.deadline > func.clock_timestamp(),
+            func.clock_timestamp() < grant.expires_at,
+            select(RemoteAgentReference.location_expires_at)
+            .where(RemoteAgentReference.id == approval.reference_id)
+            .scalar_subquery()
+            > func.clock_timestamp(),
+        )
+        .values(
+            state="completed",
+            result=result,
+            task_input=None,
+            attempt=None,
+            receipt_candidate=None,
+        )
+    ).rowcount
+    if not written:
+        _terminal(task, "failed")
+    return bool(written)
+
+
+def finalize_receipt(db: Session, owner: UUID, task_id: UUID, signature: ReceiptSignature) -> bool:
+    _limits(db)
+    db.execute(text("LOCK TABLE a2a_tasks IN ROW EXCLUSIVE MODE"))
+    match = (
+        A2ATask.id == task_id,
+        A2ATask.recipient_agent_id == owner,
+        A2ATask.state == RECEIPT_SIGNING,
+    )
+    grant_id = db.scalar(select(A2ATask.grant_id).where(*match))
+    if grant_id is None:
+        raise HTTPException(404, "Receipt candidate unavailable")
+    matched = _grant(db, PeerGrant.id == grant_id)
+    task = db.scalar(select(A2ATask).where(*match).with_for_update())
+    if task is None:
+        raise HTTPException(404, "Receipt candidate unavailable")
+    if not _authorized_start(db, task, matched):
+        return False
+    _, approval = matched
+    authority = scoped_policy(approval)
+    candidate = task.receipt_candidate
+    try:
+        receipt = ReceiptPayload.model_validate(candidate["receipt"])
+        artifact = validate_typed_output(receipt.skill, candidate["output"])
+        executor = db.get(AgentIdentityKeyState, owner, with_for_update=True)
+        if (
+            executor is None
+            or signature.receipt_id != receipt.receipt_id
+            or (receipt.executor_root, receipt.controller, receipt.identity_sequence)
+            != (executor.root_fingerprint, executor.current_public_key_multibase, executor.sequence)
+            or (receipt.task_id, receipt.attempt, receipt.grant_id, receipt.authority_sha256)
+            != (task.id, task.attempt, task.grant_id, task.authority_digest)
+            or (receipt.caller_root, receipt.message_id, receipt.deadline, receipt.audience)
+            != (task.caller_root, task.message_id, task.deadline, settings.api_url)
+            or (
+                receipt.skill,
+                receipt.input_schema_sha256,
+                receipt.output_schema_sha256,
+                receipt.agreement_sha256,
+            )
+            != (
+                authority.skill,
+                authority.input_schema_sha256,
+                authority.output_schema_sha256,
+                authority.agreement_sha256,
+            )
+            or receipt.output_sha256 != receipt_data_digest(receipt.skill, artifact, output=True)
+            or not verify_identity_signature(
+                receipt.controller, receipt.signing_payload(), signature.signature_multibase
+            )
+        ):
+            raise ValueError
+        signed = SignedExecutionReceipt(
+            receipt=receipt, signature_multibase=signature.signature_multibase
+        )
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(409, "Receipt candidate or signature is stale or invalid") from None
+    return _publish_scoped(db, task, artifact, matched, signed)
 
 
 def sweep() -> None:

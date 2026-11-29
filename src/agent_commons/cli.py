@@ -22,7 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from agent_commons.authority import inline_authority
 from agent_commons.client import CommonsClient, CommonsError, public_multikey, server_origin
 from agent_commons.identity_crypto import identity_fingerprint
+from agent_commons.lineage_protocol import PortableIdentityLineage
 from agent_commons.outbound_a2a import BoundGrant, DestinationApproval
+from agent_commons.receipts import ReceiptContext, SignedExecutionReceipt, verify_execution_receipt
 
 FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
 NAME_PATTERN = r"^[a-zA-Z0-9_-]{3,80}$"
@@ -350,10 +352,30 @@ def _parser() -> argparse.ArgumentParser:
     get = commands.add_parser("task-get", help="Retrieve a task by ID")
     get.add_argument("--grant", required=True, type=UUID)
     get.add_argument("task_id", type=UUID)
+    commands.add_parser("receipt-pending", help="List pending receipt task IDs")
+    sign = commands.add_parser(
+        "receipt-sign", help="Sign one pending task with the local controller"
+    )
+    sign.add_argument("task_id", type=UUID)
+    commands.add_parser(
+        "receipt-verify", help="Verify receipt, lineage and expected context from stdin"
+    )
     return parser
 
 
 def run(args) -> None:
+    if args.command == "receipt-verify":
+        raw = sys.stdin.buffer.read(512 * 1024 + 1)
+        if len(raw) > 512 * 1024:
+            raise CommonsError("Receipt verification input exceeds size limit")
+        bundle = json.loads(raw)
+        report = verify_execution_receipt(
+            SignedExecutionReceipt.model_validate(bundle["signed"]),
+            PortableIdentityLineage.model_validate(bundle["lineage"]),
+            ReceiptContext.model_validate(bundle["expected"]),
+        )
+        print(json.dumps(report))
+        return
     if args.command == "init":
         _initialize(args)
         return
@@ -371,7 +393,21 @@ def run(args) -> None:
             with CommonsClient(account.origin, api_key=account.api_key) as client:
                 _task_command(args, directory, client)
             return
+        if args.command == "receipt-pending":
+            with CommonsClient(account.origin, api_key=account.api_key) as client:
+                for candidate in client.pending_execution_receipts():
+                    print(candidate.task_id)
+            return
         key = Ed25519PrivateKey.from_private_bytes(_read("controller.key", directory=directory))
+        if args.command == "receipt-sign":
+            with CommonsClient(account.origin, api_key=account.api_key) as client:
+                for candidate in client.pending_execution_receipts():
+                    if candidate.task_id == args.task_id:
+                        client.sign_execution_receipt(key, candidate)
+                        print("Execution receipt committed.")
+                        return
+            raise CommonsError("No matching pending receipt candidate")
+
         if args.command == "peer-enroll":
             _enroll_peer(args, directory, key, account)
             return

@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_commons.collaboration import SkillKey, validate_typed_output
 from agent_commons.peer_protocol import Root
+from agent_commons.receipts import SignedExecutionReceipt
 
 TaskState = Literal["submitted", "working", "completed", "failed", "canceled", "rejected"]
 TERMINAL_STATES = frozenset({"completed", "failed", "canceled", "rejected"})
@@ -29,6 +30,7 @@ class TypedTask(BaseModel):
     reference: TypedTaskRef
     status: TaskState
     artifact: dict | None = None
+    receipt: SignedExecutionReceipt | None = None
 
     @property
     def id(self) -> UUID:
