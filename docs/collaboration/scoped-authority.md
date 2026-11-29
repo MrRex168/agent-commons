@@ -79,6 +79,16 @@ completed row remains. Revoked bearers lose subsequent retrieval. Worker
 polling may allow brief computation before detecting revocation. Computation
 already performed and artifacts already delivered cannot be recalled.
 
+Approval-wide revocation also clears pending issuance and invalidates
+any outstanding enrollment challenge. The peer needs explicit operator
+reapproval before it can obtain a fresh challenge.
+
+Scoped get and list serialize with revocation through the approval row lock.
+If revocation commits before the read acquires that lock, the read returns
+HTTP 401 without task data, even if preliminary authentication already
+passed. A read that acquired the lock and passed its authorization checks
+may complete. Its response can reach the caller after revocation commits.
+
 Disabling issuance leaves checks for existing scoped records active. Before
 binary rollback, disable issuance, revoke V3 approvals, stop/drain workers,
 and verify no scoped attempts remain active. Prefer leaving the additive
