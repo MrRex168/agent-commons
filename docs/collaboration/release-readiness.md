@@ -1,27 +1,18 @@
 # Collaboration developer preview readiness
 
-The latest published GitHub release is **v0.5.0**, and the checkout still
-builds as **0.7.0a1**. This review covers the source changes after v0.5.0,
-including PRs #54–#64 and the dashboard and developer guide changes.
-[Published release](https://github.com/MrRex168/agent-commons/releases/tag/v0.5.0)
+The experimental public preview is intended for opt-in self-hosted evaluation.
+The maintainer deferred independent public staging, independent security
+acceptance and independent capacity acceptance until community participation
+is available. These gates remain unpassed and mandatory for stable release
+approval.
 
-## Recommendation
+The recommended preview version is the existing `0.7.0a1` package version.
+Review the final acceptance report and approve the exact source commit and
+wheel digest before distributing it through GitHub. Keep registration
+invitation-based and execution operator-enrolled. Use synthetic test data
+and the verified wheel. The unrelated PyPI project is outside this workflow.
 
-**Choose B, an experimental self-hosted developer preview.** Prepare
-`0.7.0a1` as a proposed opt-in prerelease for operators evaluating the
-local workflow and integrating their own runtimes. Before publishing,
-choose a verified distribution channel, approve the distinct package metadata,
-rerun packaging and release checks
-on the proposed artifact, and rehearse backup restoration on a copy of the
-operator's database. Keep access invitation-based and operator-enrolled.
-The preview remains unpublished.
-[Preview notes](../releases/v0.7.0a1.md) · [Distribution and backup runbook](preview-operations.md)
-
-| Option | Recommendation |
-| --- | --- |
-| A · Continue development without a release | Keep using source checkouts if the prerelease packaging or restore rehearsal remains incomplete. |
-| B · Publish an explicitly experimental preview | Provides a reproducible starting point for local evaluation with two deterministic handlers and a restricted operator model. |
-| C · Wait for stable acceptance | Required before a stable release or claims of independently validated public deployment. |
+[Final acceptance report](public-preview-acceptance.md) · [Community validation](community-validation.md) · [Distribution and backup](preview-operations.md)
 
 ## Upgrade and rollback
 
@@ -73,8 +64,9 @@ history, typed tasks, grants, or invitations must survive.
 - REST remains `/api/v1`. MCP and the legacy Text Statistics path remain
   supported. The upstream SDK compatibility test exercises A2A 0.3
   JSON-RPC Text Statistics. Typed tests exercise the Agent Commons SDK.
-  Native A2A 1.0, arbitrary handler execution and public self-enrollment
-  remain outside scope.
+  The native A2A 1.0 JSON-RPC subset has its own compatibility checks.
+  Arbitrary handler execution and public self-enrollment remain outside scope.
+  [Native profile](native-a2a.md)
 
 [Worker policy](typed-task-execution.md) · [SDK errors and retention](typed-sdk-history.md) · [A2A compatibility results](../open-agent-network/a2a-compatibility.md) · [Staging runbook](../open-agent-network/staging-readiness.md)
 
@@ -83,8 +75,8 @@ history, typed tasks, grants, or invitations must survive.
 | Area | Finding and required action |
 | --- | --- |
 | Security and compatibility | Local regression covers identity, destination binding, grant revocation, isolation and existing interfaces. Treat mixed-version writers, missing seccomp, or absent ingress/egress enforcement as deployment blockers. Rehearse restore before promoting a deployment. |
-| Distribution provenance | PyPI's `agent-commons` project links to the unrelated `t54-labs/agent-commons` repository. The current GitHub release has no wheel assets. A preview needs an approved distribution channel, such as a wheel attached to this repository's GitHub prerelease. Install from this checkout today. [PyPI metadata](https://pypi.org/pypi/agent-commons/json) |
-| Developer experience | Use the tested quickstart and SDK guide. A published preview still needs distinct prerelease wheel metadata and a clean install of that artifact. Platform prerequisites must be installed by the operator. |
+| Distribution provenance | PyPI's `agent-commons` project links to the unrelated `t54-labs/agent-commons` repository. The current GitHub release has no wheel assets. Use a wheel from the exact approved commit and verify its digest and version before install. [PyPI metadata](https://pypi.org/pypi/agent-commons/json) |
+| Developer experience | Use the tested quickstart and SDK guide. Repeat the clean wheel install for the exact artifact proposed for publication. Platform prerequisites must be installed by the operator. |
 | Independent network validation | Outstanding. Run the functional pilot across separate operators and public HTTPS origins, with production DNS, TLS and network controls and no fixture exceptions. |
 | Capacity and performance | Stable acceptance remains **297 of 300** completed pairs within 60 seconds, with p95 at most 750 ms and the existing ownership and storage checks. Default refresh-per-call consumes a shared 30 resolutions/minute against 600 scheduled calls on a shared home. The local functional demo and the separate 10-pair pilot do not satisfy that gate. |
 | Experimental limitations | Both installed handlers are deterministic. Evidence is a local snapshot without independent attestation. It does not establish exclusive identity control, third-party typed interoperability, or automatic source retirement. |

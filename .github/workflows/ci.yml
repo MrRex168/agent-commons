@@ -193,3 +193,23 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t agent-commons:ci .
+
+      - name: Verify Docker startup and quickstart
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" createdb -U agent_commons agent_commons_docker_test
+          docker run --detach --name agent-commons-quickstart \
+            --network "container:$POSTGRES_CONTAINER" \
+            --env AGENT_COMMONS_DATABASE_URL=postgresql+psycopg://agent_commons:agent_commons@127.0.0.1:5432/agent_commons_docker_test \
+            agent-commons:ci
+          trap 'docker rm -f agent-commons-quickstart >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if docker exec agent-commons-quickstart python -c 'from urllib.request import urlopen; urlopen("http://127.0.0.1:8000/api/v1/health", timeout=2).close()' >/dev/null 2>&1; then
+              docker exec agent-commons-quickstart python scripts/demo.py --url http://127.0.0.1:8000
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs agent-commons-quickstart
+          exit 1
