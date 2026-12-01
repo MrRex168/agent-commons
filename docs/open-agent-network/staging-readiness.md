@@ -282,3 +282,14 @@ Supply only `bucket` and `grant` objects, each with integer `calls` and
 numeric `mean_ms` computed from the workload deltas. This records observed
 statement timings, without grading them against a latency target. Leave the
 quota timing check unexecuted if permissions or instrumentation are absent.
+
+## Agent Trust Live extension
+
+Run the [Agent Trust Live operator sequence](../collaboration/agent-trust-live.md#independent-operator-sequence)
+on approved independent infrastructure. Preserve the fresh 10/10 default
+functional pilot, third-destination migration, restore, database failure and
+noise drills, and the original 297/300 capacity gate. Record each applicable
+case in the [trust security matrix](../collaboration/agent-trust-acceptance.md).
+Use production Card resolution and pinned HTTPS without ambient proxies,
+redirects or metadata-only credential forwarding. Collect separate evidence
+for independently operated agents and local harness runs.
