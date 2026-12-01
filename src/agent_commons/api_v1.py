@@ -9,6 +9,7 @@ from agent_commons.discovery import router as discovery_router
 from agent_commons.federated_discovery import router as federated_discovery_router
 from agent_commons.freshness import router as freshness_router
 from agent_commons.lineage import router as lineage_router
+from agent_commons.local_trust import router as local_trust_router
 from agent_commons.migration import router as migration_router
 from agent_commons.migration_lineage import router as continuity_router
 from agent_commons.persistence import router as persistence_router
@@ -31,6 +32,7 @@ router.include_router(remote_resolution_router)
 router.include_router(relationships_router)
 router.include_router(federated_discovery_router)
 router.include_router(collaboration_router)
+router.include_router(local_trust_router)
 router.include_router(receipt_router)
 router.include_router(a2a_router)
 router.include_router(communication_router)

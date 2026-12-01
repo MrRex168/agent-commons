@@ -61,6 +61,7 @@ from agent_commons.peer_protocol import (
 )
 from agent_commons.receipts import ReceiptPayload, SignedExecutionReceipt
 from agent_commons.security import REGISTRATION_INVITATION_HEADER
+from agent_commons.trust_protocol import CapabilityImport, ReceiptImport, TrustPolicy, TrustTarget
 from agent_commons.typed_client_models import (
     TERMINAL_STATES,
     CollaborationObservation,
@@ -883,6 +884,36 @@ class CommonsClient:
             }
         }
         return self._typed_task(grant, "message/send", params, skill=skill)
+
+    def import_trust_evidence(self, evidence: CapabilityImport | ReceiptImport) -> dict:
+        return self._request(
+            "Trust evidence import",
+            "POST",
+            "agents/me/local-trust/evidence",
+            body=evidence.model_dump(mode="json"),
+        )
+
+    def list_trust_evidence(self, *, after: UUID | None = None) -> dict:
+        path = "agents/me/local-trust/evidence"
+        if after is not None:
+            path += "?" + urlencode({"after": str(after)})
+        return self._request("Local evidence", "GET", path)
+
+    def configure_trust_policy(self, policy: TrustPolicy) -> dict:
+        return self._request(
+            "Local trust policy",
+            "PUT",
+            "agents/me/local-trust/policy",
+            body=policy.model_dump(mode="json"),
+        )
+
+    def evaluate_trust(self, target: TrustTarget) -> dict:
+        return self._request(
+            "Local trust evaluation",
+            "POST",
+            "agents/me/local-trust/evaluate",
+            body=target.model_dump(mode="json"),
+        )
 
     def pending_execution_receipts(self) -> list[ReceiptPayload]:
         response = self._request(

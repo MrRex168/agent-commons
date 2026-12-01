@@ -15,6 +15,7 @@ from agent_commons import (  # noqa: F401
     registration,
     remote_models,
     rotation_models,
+    trust_models,
 )
 from agent_commons.config import settings
 from agent_commons.db import Base

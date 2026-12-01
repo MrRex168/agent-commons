@@ -25,6 +25,7 @@ from agent_commons.identity_crypto import identity_fingerprint
 from agent_commons.lineage_protocol import PortableIdentityLineage
 from agent_commons.outbound_a2a import BoundGrant, DestinationApproval
 from agent_commons.receipts import ReceiptContext, SignedExecutionReceipt, verify_execution_receipt
+from agent_commons.trust_protocol import MAX_IMPORT_BYTES, EvidenceImport, TrustPolicy, TrustTarget
 
 FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
 NAME_PATTERN = r"^[a-zA-Z0-9_-]{3,80}$"
@@ -360,7 +361,27 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "receipt-verify", help="Verify receipt, lineage and expected context from stdin"
     )
+    commands.add_parser("trust-import", help="Import signed evidence from JSON on stdin")
+    commands.add_parser("trust-policy", help="Configure a local evidence policy from JSON on stdin")
+    evidence = commands.add_parser("trust-evidence", help="List a page of local evidence")
+    evidence.add_argument("--after", type=UUID)
+    trust = commands.add_parser("trust-evaluate", help="Evaluate an identity and exact skill")
+    trust.add_argument("subject")
+    trust.add_argument("skill")
     return parser
+
+
+def _trust_command(args, client: CommonsClient) -> dict:
+    if args.command == "trust-evidence":
+        return client.list_trust_evidence(after=args.after)
+    if args.command == "trust-evaluate":
+        return client.evaluate_trust(TrustTarget(subject=args.subject, skill=args.skill))
+    raw = sys.stdin.buffer.read(MAX_IMPORT_BYTES + 1)
+    if len(raw) > MAX_IMPORT_BYTES:
+        raise CommonsError("Trust input exceeds size limit")
+    if args.command == "trust-import":
+        return client.import_trust_evidence(EvidenceImport.validate_json(raw))
+    return client.configure_trust_policy(TrustPolicy.model_validate_json(raw))
 
 
 def run(args) -> None:
@@ -389,6 +410,10 @@ def run(args) -> None:
 
     with _directory(args.config) as directory:
         account = LocalAccount.model_validate_json(_read("account.json", directory=directory))
+        if args.command.startswith("trust-"):
+            with CommonsClient(account.origin, api_key=account.api_key) as client:
+                print(json.dumps(_trust_command(args, client), indent=2))
+            return
         if args.command in ("task-send", "task-get"):
             with CommonsClient(account.origin, api_key=account.api_key) as client:
                 _task_command(args, directory, client)
