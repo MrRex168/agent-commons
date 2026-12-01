@@ -1,9 +1,10 @@
 # External preview capacity
 
-Apply `alembic upgrade head` through `0017_preview_capacity` before enabling
-`AGENT_COMMONS_PREVIEW_LIMITS=true`. This flag is off by default. It requires
-database-backed A2A grants, invite-only registration, and the canonical HTTPS
-audience already required by grant mode. Set the same configuration on every
+Apply `alembic upgrade head` from the approved deployment checkout before
+enabling `AGENT_COMMONS_PREVIEW_LIMITS=true`. Migration
+`0017_preview_capacity` introduced the quota schema. This flag is off by default.
+It requires database-backed A2A grants, invite-only registration, and the
+canonical HTTPS audience already required by grant mode. Set the same configuration on every
 worker for the instance and point every worker at its primary PostgreSQL
 database. Apply schema changes before restarting workers on the new code.
 [Peer enrollment runbook](peer-enrollment.md)
