@@ -125,6 +125,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Prove the local Agent Trust Live lifecycle
+        env:
+          AGENT_COMMONS_DEMO_DATABASE_URL: postgresql://agent_commons:agent_commons@127.0.0.1:5432/postgres
+        run: |
+          demo_status=0
+          python -m scripts.agent_trust_live > agent-trust-live.json || demo_status=$?
+          python -m scripts.agent_trust_acceptance --demo agent-trust-live.json > trust-acceptance.json
+          python -m scripts.agent_trust_acceptance --demo agent-trust-live.json --markdown > trust-acceptance.md
+          exit "$demo_status"
+
+      - name: Upload sanitized local trust evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-trust-live
+          path: |
+            agent-trust-live.json
+            trust-acceptance.json
+            trust-acceptance.md
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Test the upstream A2A 0.3 and 1.0 SDK
         env:
           AGENT_COMMONS_A2A_SDK_SPIKE: "1"

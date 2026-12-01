@@ -52,7 +52,7 @@ ENROLLMENT_PATH = re.compile(r"/api/v1/peers/[0-9a-f-]{36}/(?:challenge|redeem)"
 
 
 @contextmanager
-def local_dispatch(nodes, cert):
+def local_dispatch(nodes, cert, *, native_cards=()):
     """Adapt only address admission and trust root for this demo process."""
     allowed = frozenset(node.url for node in nodes.values())
     transfer = outbound_https._transfer
@@ -61,7 +61,11 @@ def local_dispatch(nodes, cert):
         origin = str(url.copy_with(path="/")).rstrip("/")
         if (
             origin not in allowed
-            or not (url.path == "/a2a" or ENROLLMENT_PATH.fullmatch(url.path))
+            or not (
+                url.path == "/a2a"
+                or ENROLLMENT_PATH.fullmatch(url.path)
+                or str(url) in native_cards
+            )
             or url.query
         ):
             raise outbound_https.DestinationError("Route is outside the local fixture")
