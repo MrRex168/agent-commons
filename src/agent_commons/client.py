@@ -19,6 +19,19 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, Field, TypeAdapter
 
 from agent_commons import a2a_native, outbound_https
+from agent_commons.accountability import (
+    MAX_ITEMS,
+    AccountabilityBundle,
+    BundleLineage,
+    EvaluationAssertion,
+    ExportSelection,
+    SummaryAssertion,
+    VerificationContext,
+    accountability_digest,
+    make_manifest,
+    selected_imports,
+    verify_accountability_bundle,
+)
 from agent_commons.authority import SCOPED_TOKEN_PREFIX, ExecutionAuthority, inline_authority
 from agent_commons.capability_evidence import (
     EXTENSION_PREFIX as EVIDENCE_PREFIX,
@@ -61,7 +74,13 @@ from agent_commons.peer_protocol import (
 )
 from agent_commons.receipts import ReceiptPayload, SignedExecutionReceipt
 from agent_commons.security import REGISTRATION_INVITATION_HEADER
-from agent_commons.trust_protocol import CapabilityImport, ReceiptImport, TrustPolicy, TrustTarget
+from agent_commons.trust_protocol import (
+    CapabilityImport,
+    EvidenceSummary,
+    ReceiptImport,
+    TrustPolicy,
+    TrustTarget,
+)
 from agent_commons.typed_client_models import (
     TERMINAL_STATES,
     CollaborationObservation,
@@ -884,6 +903,108 @@ class CommonsClient:
             }
         }
         return self._typed_task(grant, "message/send", params, skill=skill)
+
+    def export_accountability(
+        self, key: Ed25519PrivateKey, selection: ExportSelection
+    ) -> AccountabilityBundle:
+        """Sign explicitly selected originals and owner-visible local assertions."""
+        size = (
+            len(selection.proofs) + len(selection.summary_ids) + len(selection.evaluation_targets)
+        )
+        if not 1 <= size <= MAX_ITEMS or len(set(selection.summary_ids)) != len(
+            selection.summary_ids
+        ):
+            raise CommonsError("Select between one and sixteen distinct accountability items")
+        lineage = BundleLineage.model_validate(
+            self._request("Exporter lineage", "GET", "agents/me/identity/lineage")
+        )
+        if lineage.current_public_key_multibase != public_multikey(key):
+            raise CommonsError("Local key does not match the exporter controller")
+        items = list(selection.proofs)
+        if selection.summary_ids:
+            wanted = {str(identifier) for identifier in selection.summary_ids}
+            rows = {}
+            cursor = None
+            # M2.4 bounds each owner to 128 records and returns pages of 25.
+            for _ in range(6):
+                page = self.list_trust_evidence(after=cursor)
+                for row in page["evidence"]:
+                    if row["id"] in wanted:
+                        rows[row["id"]] = row
+                if rows.keys() == wanted or not page["next_cursor"]:
+                    break
+                cursor = UUID(page["next_cursor"])
+            if rows.keys() != wanted:
+                raise CommonsError("Selected local evidence is unavailable")
+            for identifier in selection.summary_ids:
+                row = rows[str(identifier)]
+                summary = EvidenceSummary.model_validate(
+                    {name: row[name] for name in EvidenceSummary.model_fields if name in row}
+                )
+                items.append(
+                    SummaryAssertion(
+                        kind="summary",
+                        source_id=identifier,
+                        source_digest=row["digest"],
+                        summary=summary,
+                    )
+                )
+        for target in selection.evaluation_targets:
+            report = self.evaluate_trust(target)
+            items.append(
+                EvaluationAssertion(
+                    kind="evaluation",
+                    subject=target.subject,
+                    skill=target.skill,
+                    evaluation_version=report["evaluation_version"],
+                    evaluated_at=report["evaluated_at"],
+                    status=report["status"],
+                    policy_sha256=(
+                        accountability_digest(report["policy"])
+                        if report["policy"] is not None
+                        else None
+                    ),
+                )
+            )
+        manifest = make_manifest(lineage, items, now=datetime.now(UTC))
+        bundle = AccountabilityBundle(
+            manifest=manifest,
+            lineage=lineage,
+            evidence=items,
+            signature_multibase=_sign(key, manifest.signing_payload()),
+        )
+        report = verify_accountability_bundle(bundle)
+        if any(
+            item["verification"] == "failed" or item.get("conflict") for item in report["evidence"]
+        ):
+            raise CommonsError("Selected original proofs are invalid or conflicting")
+        return bundle
+
+    def import_accountability(
+        self,
+        bundle: AccountabilityBundle,
+        *,
+        evidence_digests: list[str],
+        context: VerificationContext | None = None,
+    ) -> dict:
+        """Prevalidate the selection, then import independently until the first error."""
+        imports = selected_imports(bundle, evidence_digests, context or VerificationContext())
+        results = []
+        failed = False
+        for digest, evidence in imports:
+            if failed:
+                results.append({"digest": digest, "status": "not_attempted"})
+                continue
+            try:
+                record = self.import_trust_evidence(evidence)
+            except CommonsError as exc:
+                results.append(
+                    {"digest": digest, "status": "unconfirmed", "http_status": exc.status}
+                )
+                failed = True
+            else:
+                results.append({"digest": digest, "status": "stored", "record_id": record["id"]})
+        return {"bundle_id": str(bundle.manifest.bundle_id), "evidence": results}
 
     def import_trust_evidence(self, evidence: CapabilityImport | ReceiptImport) -> dict:
         return self._request(

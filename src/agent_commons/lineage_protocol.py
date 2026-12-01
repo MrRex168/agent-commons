@@ -211,3 +211,18 @@ def verify_lineage(lineage: PortableIdentityLineage) -> IdentityLineageVerificat
         sequence=current_sequence,
         recovery_policy_revision=current_policy.revision if current_policy else None,
     )
+
+
+def bound_evidence_lineage(lineage: PortableIdentityLineage) -> None:
+    if len(lineage.transitions) > 64 or len(lineage.recovery_policies) > 64:
+        raise ValueError("Lineage exceeds trust verification limits")
+    entries = [*lineage.transitions, *lineage.recovery_policies]
+    if lineage.recovery_policy is not None:
+        entries.append(lineage.recovery_policy)
+    if any(
+        len(value) > (128 if name.endswith("_multibase") else 4096)
+        for entry in [lineage, *entries]
+        for name, value in entry.model_dump(exclude_none=True).items()
+        if name.endswith("_multibase") or name == "payload"
+    ):
+        raise ValueError("Lineage exceeds trust verification limits")

@@ -19,6 +19,14 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agent_commons.accountability import (
+    MAX_BUNDLE_BYTES,
+    AccountabilityBundle,
+    ExportSelection,
+    VerificationContext,
+    parse_accountability_json,
+    verify_accountability_bundle,
+)
 from agent_commons.authority import inline_authority
 from agent_commons.client import CommonsClient, CommonsError, public_multikey, server_origin
 from agent_commons.identity_crypto import identity_fingerprint
@@ -368,6 +376,14 @@ def _parser() -> argparse.ArgumentParser:
     trust = commands.add_parser("trust-evaluate", help="Evaluate an identity and exact skill")
     trust.add_argument("subject")
     trust.add_argument("skill")
+    commands.add_parser("accountability-export", help="Sign a selected bundle from JSON on stdin")
+    verification = commands.add_parser("accountability-verify", help="Verify a bundle offline")
+    importing = commands.add_parser("accountability-import", help="Import explicit bundle evidence")
+    for command in (verification, importing):
+        command.add_argument("--context", type=Path, help="Independent verification context JSON")
+    importing.add_argument(
+        "--select", action="append", required=True, help="Evidence SHA-256 digest"
+    )
     return parser
 
 
@@ -384,7 +400,24 @@ def _trust_command(args, client: CommonsClient) -> dict:
     return client.configure_trust_policy(TrustPolicy.model_validate_json(raw))
 
 
+def _accountability_context(path: Path | None) -> VerificationContext:
+    if path is None:
+        return VerificationContext()
+    with path.open("rb") as stream:
+        return parse_accountability_json(stream.read(MAX_BUNDLE_BYTES + 1), VerificationContext)
+
+
 def run(args) -> None:
+    if args.command == "accountability-verify":
+        bundle = parse_accountability_json(
+            sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1), AccountabilityBundle
+        )
+        print(
+            json.dumps(
+                verify_accountability_bundle(bundle, context=_accountability_context(args.context))
+            )
+        )
+        return
     if args.command == "receipt-verify":
         raw = sys.stdin.buffer.read(512 * 1024 + 1)
         if len(raw) > 512 * 1024:
@@ -410,6 +443,20 @@ def run(args) -> None:
 
     with _directory(args.config) as directory:
         account = LocalAccount.model_validate_json(_read("account.json", directory=directory))
+        if args.command == "accountability-import":
+            bundle = parse_accountability_json(
+                sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1), AccountabilityBundle
+            )
+            with CommonsClient(account.origin, api_key=account.api_key) as client:
+                report = client.import_accountability(
+                    bundle,
+                    evidence_digests=args.select,
+                    context=_accountability_context(args.context),
+                )
+            print(json.dumps(report))
+            if any(item["status"] != "stored" for item in report["evidence"]):
+                raise SystemExit(1)
+            return
         if args.command.startswith("trust-"):
             with CommonsClient(account.origin, api_key=account.api_key) as client:
                 print(json.dumps(_trust_command(args, client), indent=2))
@@ -424,6 +471,14 @@ def run(args) -> None:
                     print(candidate.task_id)
             return
         key = Ed25519PrivateKey.from_private_bytes(_read("controller.key", directory=directory))
+        if args.command == "accountability-export":
+            selection = parse_accountability_json(
+                sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1), ExportSelection
+            )
+            with CommonsClient(account.origin, api_key=account.api_key) as client:
+                bundle = client.export_accountability(key, selection)
+            print(bundle.model_dump_json())
+            return
         if args.command == "receipt-sign":
             with CommonsClient(account.origin, api_key=account.api_key) as client:
                 for candidate in client.pending_execution_receipts():

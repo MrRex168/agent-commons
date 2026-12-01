@@ -14,7 +14,11 @@ from agent_commons.auth import get_current_agent
 from agent_commons.capability_evidence import verify_capability
 from agent_commons.collaboration import _unique_object
 from agent_commons.db import get_db
-from agent_commons.lineage_protocol import PortableIdentityLineage, verify_lineage
+from agent_commons.lineage_protocol import (
+    PortableIdentityLineage,
+    bound_evidence_lineage,
+    verify_lineage,
+)
 from agent_commons.models import Agent
 from agent_commons.receipts import verify_execution_receipt
 from agent_commons.remote_models import RemoteAgentReference
@@ -78,25 +82,10 @@ def _storage_error(db: Session) -> HTTPException:
     return HTTPException(503, "Local trust storage unavailable")
 
 
-def _bound_lineage(lineage: PortableIdentityLineage) -> None:
-    if len(lineage.transitions) > 64 or len(lineage.recovery_policies) > 64:
-        raise ValueError("Lineage exceeds trust verification limits")
-    entries = [*lineage.transitions, *lineage.recovery_policies]
-    if lineage.recovery_policy is not None:
-        entries.append(lineage.recovery_policy)
-    if any(
-        len(value) > (128 if name.endswith("_multibase") else 4096)
-        for entry in [lineage, *entries]
-        for name, value in entry.model_dump(exclude_none=True).items()
-        if name.endswith("_multibase") or name == "payload"
-    ):
-        raise ValueError("Lineage exceeds trust verification limits")
-
-
 def _summary(raw: dict, now: datetime) -> tuple[str, dict]:
     evidence = EvidenceImport.validate_python(raw)
     lineage = evidence.lineage
-    _bound_lineage(lineage)
+    bound_evidence_lineage(lineage)
     if isinstance(evidence, CapabilityImport):
         location = evidence.endpoint.authorization
         evidence.endpoint.verify(
@@ -302,7 +291,7 @@ def _key_history(reference: RemoteAgentReference | None) -> dict[int, str]:
         return {}
     try:
         lineage = PortableIdentityLineage.model_validate(reference.lineage)
-        _bound_lineage(lineage)
+        bound_evidence_lineage(lineage)
         verified = verify_lineage(lineage)
         if (
             verified.root_fingerprint != reference.root_fingerprint
