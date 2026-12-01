@@ -35,11 +35,12 @@ enabled. Leave the local demo entrypoint and fixture CA off these hosts.
 
 ## Deploy and verify each instance
 
-1. Agree on one reviewed commit and artifact digest. From its checkout build
-   a wheel with `python -m pip wheel --no-deps . -w dist`. Install the same
-   wheel in fresh server and developer virtual environments. Record the
-   commit, artifact digest and `python -m pip show agent-commons` version.
-   The developer needs the checkout only for the harness modules.
+1. Agree on one exact approved commit, wheel SHA-256 digest, and package
+   version. Follow the [wheel build and verification runbook](../collaboration/preview-operations.md)
+   and install the same verified wheel in fresh server and developer virtual
+   environments. Record the full commit SHA, verified digest, and matching
+   installed version for each environment. No published tag is required.
+   Use the same source commit for Alembic and the developer harness modules.
 2. Create an isolated database and two least-privilege roles under the
    operator's existing PostgreSQL credentials. The migration role owns tables
    and the runtime role receives required DML and sequence access. Use private
@@ -50,9 +51,11 @@ enabled. Leave the local demo entrypoint and fixture CA off these hosts.
    Never pass secrets on a command line.
 3. Stop traffic for an upgrade and take an encrypted backup. Test restore
    on an isolated clone, record the old head with `alembic current`, run
-   `alembic upgrade head` once with the migration role, then confirm the
-   expected head `0017_preview_capacity`. For a fresh database run the same
-   migration sequence. Validate runtime privileges on the completed schema.
+   `alembic upgrade head` once with the migration role. Confirm with
+   `alembic current` that the database is at the approved checkout's head
+   shown by `alembic heads`. The current Agent Trust head is
+   `0024_local_trust`. For a fresh database run the same migration sequence.
+   Validate runtime privileges on the completed schema.
 4. With the runtime environment injected, run a configuration check and then
    configure the supervisor to run the two workers. The example uses Nginx
    on the same host. For separate ingress use a private app bind and the
@@ -148,9 +151,11 @@ continuity. Source retirement remains an operator action.
 ## Functional pilot, capacity, and release acceptance
 
 The functional and capacity profiles have distinct acceptance criteria.
-Full v0.6.0 release acceptance requires the independent
-deployment, functional and security checks, and the original capacity
-result of at least 297 of 300 completed pairs at no more than 750 ms p95.
+Full release acceptance requires independent deployment, the 10/10
+functional pilot, third-destination migration, security checks, and the
+original capacity gate. At least 297 of 300 pairs must complete within
+60 seconds with successful-call p95 no greater than 750 ms, no ownership
+or idempotency violations, and at most 1,024 retained task rows.
 
 For the pilot, enroll five distinct caller roots and grants for one
 recipient through the normal operator workflow. Use an isolated staging

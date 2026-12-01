@@ -2,10 +2,12 @@
 
 ## Build for maintainer review
 
-Select the exact reviewed commit after merge. Record its full SHA. The proposed
-tag `v0.7.0a1` must point at that commit, and its `pyproject.toml` must declare
-`0.7.0a1`. A PR-head or CI test-merge artifact is useful for verification.
-Prepare the publication artifact again from the approved tag target.
+Select the exact approved commit after merge and record its full SHA and
+the package version in its `pyproject.toml`. Independent staging can use a
+verified wheel built from that commit before any tag or release exists.
+Use PR-head and CI test-merge artifacts for review unless the artifact's
+source SHA is the exact approved deployment commit. Publication is a
+separate maintainer decision.
 
 Use Python 3.11+ with pip, Git, and tar. From the repository checkout, build
 in an isolated environment using the pinned backend. Use an empty output path.
@@ -20,27 +22,46 @@ python -m venv /tmp/ac-preview-build
 The builder archives tracked source at that SHA, uses its commit timestamp
 as `SOURCE_DATE_EPOCH`, and checks the wheel metadata, package modules and
 entry points. Preserve the recorded toolchain when comparing reproducible
-builds. The output consists of `agent_commons-0.7.0a1-py3-none-any.whl`,
-`SHA256SUMS`, and `release-build.json`. The manifest binds the wheel and
-checksum to the source SHA, version, and proposed tag. CI stores these three
+builds. The output consists of a versioned wheel, `SHA256SUMS`, and
+`release-build.json`. The manifest records the wheel filename, SHA-256,
+source commit, and version. Its `proposed_tag` is publication metadata. CI stores these three
 files as review artifacts. Only the maintainer publishes selected assets.
 Database dumps, environments, fixture reports, and configuration secrets
 are outside the release asset set.
 
 ## Verify the exact wheel
 
-Obtain the wheel and checksum files from the approved build or this
-repository's GitHub Assets after approval. Confirm the manifest SHA matches
-the reviewed source and proposed tag. A checksum verifies the downloaded
-bytes against that manifest. It is not a signature.
+Obtain the wheel, checksums, and manifest from the approved build or this
+repository's approved GitHub release assets, if available. Obtain the full
+`APPROVED_COMMIT`, `APPROVED_VERSION`, and `APPROVED_SHA256` through a
+trusted maintainer channel. Check the manifest and wheel against those
+values before installing. A checksum confirms byte integrity. It does not
+authenticate the publisher.
 
 ```bash
+(
+set -eu
 cd /tmp/ac-preview-artifacts
-sha256sum --check SHA256SUMS
+wheel="agent_commons-${APPROVED_VERSION}-py3-none-any.whl"
+python - "$APPROVED_COMMIT" "$APPROVED_VERSION" "$APPROVED_SHA256" "$wheel" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+commit, version, digest, wheel = sys.argv[1:]
+manifest = json.loads(Path("release-build.json").read_text())
+expected = {"source_commit": commit, "version": version, "sha256": digest, "wheel": wheel}
+if any(manifest.get(key) != value for key, value in expected.items()):
+    sys.exit("Wheel manifest does not match the approved build")
+if hashlib.sha256(Path(wheel).read_bytes()).hexdigest() != digest:
+    sys.exit("Wheel SHA-256 does not match the approved build")
+PYTHON
 python -m venv /tmp/ac-preview-install
-/tmp/ac-preview-install/bin/python -m pip install ./agent_commons-0.7.0a1-py3-none-any.whl
-/tmp/ac-preview-install/bin/agent-commons --version
-/tmp/ac-preview-install/bin/python -c 'from importlib.metadata import version; from agent_commons.main import app; from agent_commons.client import CommonsClient; assert app.version == version("agent-commons") == "0.7.0a1"; assert callable(CommonsClient.delegate)'
+/tmp/ac-preview-install/bin/python -m pip install "./$wheel"
+test "$(/tmp/ac-preview-install/bin/agent-commons --version)" = "$APPROVED_VERSION"
+/tmp/ac-preview-install/bin/python -c 'import sys; from importlib.metadata import version; from agent_commons.main import app; from agent_commons.client import CommonsClient; assert app.version == version("agent-commons") == sys.argv[1]; assert callable(CommonsClient.delegate)' "$APPROVED_VERSION"
+)
 ```
 
 Use a fresh environment and the explicit wheel path. Python dependencies
@@ -89,10 +110,11 @@ the matching source checkout, which also contains demo and dashboard scripts.
    ```
 
    Run Alembic with `AGENT_COMMONS_DATABASE_URL` pointing to the verified
-   restore target. A v0.5 upgrade goes from `0014_a2a_tasks` through
-   `0020_collaboration_history`. Retain pre-upgrade backups. Downgrade
-   deletes preview history, typed tasks, typed grants and approvals across
-   the respective boundaries. A return to v0.5 with preserved pre-upgrade
+   restore target. A v0.5 upgrade starts at `0014_a2a_tasks` and runs
+   through the approved checkout's head, currently `0024_local_trust`.
+   Retain pre-upgrade backups. Downgrade deletes preview history, typed
+   tasks, typed grants and approvals across the respective boundaries.
+   Review the later authority, receipt, and local trust guards before rollback. A return to v0.5 with preserved pre-upgrade
    state requires restoring its backup using the old build. Later writes
    require separate recovery decisions.
    [Downgrade matrix](release-readiness.md#upgrade-and-rollback)

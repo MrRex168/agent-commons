@@ -27,7 +27,13 @@ The preview remains unpublished.
 
 Back up PostgreSQL and controller/recovery material separately. Rehearse
 against a copy. Close preview ingress, drain typed work, and stop workers and older web writers,
-apply `alembic upgrade head`, and verify revision `0020_collaboration_history`.
+apply `alembic upgrade head` from the approved checkout, and verify that
+`alembic current` matches `alembic heads`. The current Agent Trust head is
+`0024_local_trust`. See the [distribution and backup runbook](preview-operations.md)
+for the current upgrade procedure. The table below covers the original
+collaboration preview migrations. Also review the downgrade guards for
+[scoped authority](scoped-authority.md), [receipts](execution-receipts.md),
+and [local trust](local-trust.md) before rolling back an Agent Trust deployment.
 Start matching web and worker builds with the same database, canonical HTTPS
 audience, and recipient skill policy. Verify health and isolation before
 enabling preview traffic. Older binaries cannot safely serve a database with

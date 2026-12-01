@@ -39,6 +39,6 @@ automatic crawling, and server-hosted explorer work out of the preview.
 - **Capacity acceptance:** Keep the separate 300-pair workload. At least
   297 pairs must complete in 60 seconds with p95 no greater than 750 ms.
   A functional pass supplies no capacity verdict.
-- **Full v0.6.0 release acceptance:** Require independent staging and
+- **Full release acceptance:** Require independent staging and
   functional, security, migration, and capacity acceptance.
   [Staging runbook](staging-readiness.md#functional-pilot-capacity-and-release-acceptance)
