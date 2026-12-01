@@ -86,13 +86,12 @@ def receipt_data_digest(skill: str, data: dict, *, output: bool = False) -> str:
     return sha256(_canonical(model.model_validate(data).model_dump(mode="json"))).hexdigest()
 
 
-def verify_execution_receipt(
-    signed: SignedExecutionReceipt, lineage: PortableIdentityLineage, expected: ReceiptContext
-) -> dict[str, object]:
-    """Check attribution and caller-supplied context without granting authority."""
+def verify_receipt_attribution(
+    signed: SignedExecutionReceipt, lineage: PortableIdentityLineage
+) -> bool:
+    """Verify the signed claim and return whether its signer is superseded."""
     verified = verify_lineage(lineage)
     receipt = signed.receipt
-    authority = expected.authority
     if receipt.executor_root != verified.root_fingerprint:
         raise ValueError("Receipt executor does not match lineage")
     keys = {0: lineage.root_public_key_multibase}
@@ -106,9 +105,32 @@ def verify_execution_receipt(
         receipt.controller, receipt.signing_payload(), signed.signature_multibase
     ):
         raise ValueError("Invalid receipt controller or signature")
+    return receipt.identity_sequence < verified.sequence
+
+
+def verify_receipt_authority(receipt: ReceiptPayload, authority: ExecutionAuthority) -> None:
+    """Match a descriptor to a signed claim without evaluating grant validity."""
     recipient = UUID(authority.resource.removeprefix("inline:"))
     if authority != inline_authority(recipient, authority.skill, authority.agreement_sha256):
         raise ValueError("Unknown receipt authority or schema")
+    if (
+        receipt.skill != authority.skill
+        or receipt.authority_sha256 != authority.digest()
+        or receipt.agreement_sha256 != authority.agreement_sha256
+        or receipt.input_schema_sha256 != authority.input_schema_sha256
+        or receipt.output_schema_sha256 != authority.output_schema_sha256
+    ):
+        raise ValueError("Receipt does not match the authority descriptor")
+
+
+def verify_execution_receipt(
+    signed: SignedExecutionReceipt, lineage: PortableIdentityLineage, expected: ReceiptContext
+) -> dict[str, object]:
+    """Check attribution and caller-supplied context without granting authority."""
+    superseded = verify_receipt_attribution(signed, lineage)
+    receipt = signed.receipt
+    authority = expected.authority
+    verify_receipt_authority(receipt, authority)
     fields = {
         "task_id": expected.task_id,
         "message_id": expected.message_id,
@@ -116,11 +138,6 @@ def verify_execution_receipt(
         "executor_root": expected.executor_root,
         "audience": expected.audience,
         "grant_id": expected.grant_id,
-        "skill": authority.skill,
-        "authority_sha256": authority.digest(),
-        "agreement_sha256": authority.agreement_sha256,
-        "input_schema_sha256": authority.input_schema_sha256,
-        "output_schema_sha256": authority.output_schema_sha256,
         "input_sha256": receipt_data_digest(authority.skill, expected.input),
         "output_sha256": receipt_data_digest(authority.skill, expected.output, output=True),
     }
@@ -129,6 +146,6 @@ def verify_execution_receipt(
     return {
         "signature_valid": True,
         "context_matches": True,
-        "controller_was_superseded": receipt.identity_sequence < verified.sequence,
+        "controller_was_superseded": superseded,
         "current_authorization": "not_evaluated",
     }
