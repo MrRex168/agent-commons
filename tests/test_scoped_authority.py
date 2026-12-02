@@ -286,9 +286,9 @@ def test_terminal_lock_order_and_expiry(scoped, monkeypatch, winner):
         else:
             locked = typed_tasks._grant
 
-            def observe(db, condition):
+            def observe(db, condition, **kwargs):
                 record_pid(db)
-                return locked(db, condition)
+                return locked(db, condition, **kwargs)
 
             monkeypatch.setattr(typed_tasks, "_grant", observe)
             with SessionLocal.begin() as db:

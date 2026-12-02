@@ -16,7 +16,27 @@ class PeerApproval(Base):
             "AND octet_length(authority::text) <= 1024)",
             name="ck_peer_approvals_authority",
         ),
-        sa.UniqueConstraint("caller_root", "recipient_agent_id"),
+        sa.Index(
+            "uq_peer_approval_legacy",
+            "caller_root",
+            "recipient_agent_id",
+            unique=True,
+            postgresql_where=sa.text("required_agreement_digest IS NULL"),
+        ),
+        sa.Index(
+            "uq_peer_approval_agreement_digest",
+            "caller_root",
+            "recipient_agent_id",
+            sa.text("(authority->>'agreement_sha256')"),
+            unique=True,
+            postgresql_where=sa.text("authority->>'agreement_sha256' IS NOT NULL"),
+        ),
+        sa.CheckConstraint(
+            "required_agreement_digest IS NULL OR ("
+            "required_agreement_digest ~ '^[0-9a-f]{64}$' AND "
+            "required_agreement_digest IS NOT DISTINCT FROM authority->>'agreement_sha256')",
+            name="ck_peer_required_agreement",
+        ),
         sa.CheckConstraint("lifetime_hours BETWEEN 1 AND 24", name="ck_peer_grant_lifetime"),
     )
 
@@ -31,6 +51,7 @@ class PeerApproval(Base):
     scopes: Mapped[list[str]] = mapped_column(JSONB)
     skill_scopes: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
     authority: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    required_agreement_digest: Mapped[str | None] = mapped_column(sa.String(64))
     audience: Mapped[str] = mapped_column(sa.String(500))
     lifetime_hours: Mapped[int]
     issuance_pending: Mapped[bool]

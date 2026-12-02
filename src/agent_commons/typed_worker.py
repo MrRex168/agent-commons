@@ -47,6 +47,8 @@ def execute(claimed: Claim, is_current: Callable[[Claim], bool] = current) -> di
     seconds = (claimed.deadline - datetime.now(UTC)).total_seconds()
     if seconds <= 0 or not is_current(claimed):
         return None
+    if claimed.execution_budget is not None:
+        seconds = min(seconds, claimed.execution_budget)
     deadline = monotonic() + seconds
     raw = json.dumps(claimed.data, ensure_ascii=False, separators=(",", ":")).encode()
     with TemporaryFile() as source, TemporaryFile() as output:

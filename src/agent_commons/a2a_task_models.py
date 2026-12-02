@@ -45,4 +45,6 @@ class A2ATask(Base):
     attempt: Mapped[UUID | None]
     grant_id: Mapped[UUID | None]
     authority_digest: Mapped[str | None] = mapped_column(String(64))
+    required_agreement_digest: Mapped[str | None] = mapped_column(String(64))
+    execution_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     receipt_candidate: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
