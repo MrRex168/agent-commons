@@ -81,3 +81,19 @@ class PeerGrant(Base):
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
     rate_next_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+
+
+class GrantStatusCredential(Base):
+    __tablename__ = "grant_status_credentials"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    grant_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("peer_grants.id", ondelete="CASCADE"), unique=True
+    )
+    home: Mapped[str] = mapped_column(sa.String(500))
+    home_key: Mapped[str] = mapped_column(sa.String(128))
+    caller_location: Mapped[str] = mapped_column(sa.String(64))
+    recipient_location: Mapped[str] = mapped_column(sa.String(64))
+    expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
+    invalidated: Mapped[bool]
+    nonces: Mapped[dict[str, int]] = mapped_column(JSONB)
