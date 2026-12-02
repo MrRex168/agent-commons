@@ -315,6 +315,12 @@ def activate_agreement(
             .where(
                 PeerApproval.caller_root == signed.terms.caller_root,
                 PeerApproval.recipient_agent_id == owner,
+                PeerApproval.authority == signed.terms.authority(owner).model_dump(),
+                PeerApproval.audience == settings.api_url,
+                PeerApproval.reference_id == head.caller_reference_id,
+                PeerApproval.required_agreement_digest == row.digest
+                if settings.agreement_execution
+                else PeerApproval.required_agreement_digest.is_(None),
             )
             .with_for_update()
         )

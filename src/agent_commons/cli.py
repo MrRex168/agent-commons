@@ -199,6 +199,7 @@ def _operator_peer(args) -> None:
                 lifetime_hours=args.hours,
                 skills=args.skill,
                 authority=_cli_authority(args),
+                require_agreement=args.require_agreement,
             )
         elif args.command == "peer-revoke-approval":
             revoke_approval(db, args.approval)
@@ -371,6 +372,7 @@ def _parser() -> argparse.ArgumentParser:
     issue.add_argument("--output", type=Path, required=True)
     approve = commands.add_parser("peer-approve", help="Approve enrollment as database operator")
     approve.add_argument("--reference", required=True, type=UUID)
+    approve.add_argument("--require-agreement", action="store_true")
     approve.add_argument("--hours", type=int, default=1)
     enroll = commands.add_parser("peer-enroll", help="Redeem a peer approval with a local key")
     enroll.add_argument("--url", required=True)

@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     a2a_native: bool = False
     collaboration_execution: bool = False
     scoped_authority_issuance: bool = False
+    agreement_execution: bool = False
     execution_receipts: bool = False
     collaboration_skills: dict[UUID, SkillScopes] = Field(default_factory=dict)
 
@@ -71,6 +72,8 @@ class Settings(BaseSettings):
                 registry.get(scope)
         if self.execution_receipts and not self.collaboration_execution:
             raise ValueError("Execution receipts require typed collaboration execution")
+        if self.agreement_execution and not self.collaboration_execution:
+            raise ValueError("Agreement execution requires typed collaboration execution")
         if self.scoped_authority_issuance and not self.collaboration_execution:
             raise ValueError("Scoped issuance requires typed collaboration execution")
         if self.a2a_native and not self.collaboration_execution:

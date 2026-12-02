@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -24,9 +24,11 @@ from agent_commons.a2a_tasks import (
     SendConfiguration,
     StrictModel,
 )
+from agent_commons.agreement_execution import AgreementFence, current_fence, lock_agreement
 from agent_commons.authority import SCOPED_SKILL_PREFIX, SCOPED_TOKEN_PREFIX
 from agent_commons.collaboration import (
     BUILTIN_EXECUTABLE_SKILLS,
+    _canonical,
     validate_typed_output,
     validate_typed_request,
 )
@@ -76,21 +78,40 @@ class TypedSend(StrictModel):
 def _limits(db: Session) -> None:
     db.execute(text("SET LOCAL statement_timeout = '2s'"))
     db.execute(text("SET LOCAL lock_timeout = '1s'"))
+    db.execute(text("SET LOCAL agent_commons.agreement_writer = 'v1'"))
 
 
 def _clock(db: Session) -> datetime:
     return db.scalar(select(func.clock_timestamp()))
 
 
-def _grant(db: Session, condition) -> tuple[PeerGrant, PeerApproval] | None:
-    # Approval, reference (scoped only), grant, then task; operator paths
-    # acquire the same row locks in the same order.
-    approval = db.scalar(
-        select(PeerApproval)
+def _grant(
+    db: Session, condition, *, enforce_agreement: bool = False
+) -> tuple[PeerGrant, PeerApproval, AgreementFence | None] | None:
+    # Discover the immutable grant association without a row lock, then lock
+    # agreement head before approval, reference, grant, local identity and task.
+    binding = db.execute(
+        select(
+            PeerApproval.id, PeerApproval.recipient_agent_id, PeerApproval.required_agreement_digest
+        )
         .join(PeerGrant, PeerGrant.approval_id == PeerApproval.id)
         .where(condition, PeerApproval.audience == settings.api_url)
-        .with_for_update(of=PeerApproval)
+    ).one_or_none()
+    if binding is None:
+        return None
+    digest = binding.required_agreement_digest
+    head = (
+        lock_agreement(db, binding.recipient_agent_id, digest)
+        if enforce_agreement and settings.agreement_execution and digest is not None
+        else None
     )
+    approval = db.get(PeerApproval, binding.id, with_for_update=True, populate_existing=True)
+    if approval is not None and (
+        approval.audience != settings.api_url
+        or approval.recipient_agent_id != binding.recipient_agent_id
+        or approval.required_agreement_digest != digest
+    ):
+        return None
     if approval is None or not (approval.skill_scopes or approval.authority is not None):
         return None
     reference = None
@@ -121,7 +142,8 @@ def _grant(db: Session, condition) -> tuple[PeerGrant, PeerApproval] | None:
         or (reference is not None and reference.endpoint_status(now) != "authorized")
     ):
         return None
-    return grant, approval
+    fence = current_fence(db, head, approval, reference) if head is not None else None
+    return grant, approval, fence
 
 
 def _bearer_condition(token: str):
@@ -171,7 +193,13 @@ def _terminal(task: A2ATask, state: str, artifact: dict | None = None) -> None:
     task.receipt_candidate = None
 
 
-def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object) -> dict:
+def _reserve(
+    db: Session,
+    grant: PeerGrant,
+    approval: PeerApproval,
+    raw: object,
+    fence: AgreementFence | None = None,
+) -> dict:
     params = TypedSend.model_validate(raw)
     configuration = params.configuration
     if configuration and (
@@ -236,7 +264,23 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
             raise RPCError(-32010, "messageId was used for different task content")
         if authority_digest is not None and "tasks/get" not in approval.scopes:
             raise HTTPException(403, "Credential is not authorized to retrieve the task")
+        if existing.required_agreement_digest != approval.required_agreement_digest:
+            raise HTTPException(403, "Typed task is not authorized")
+        if (
+            approval.required_agreement_digest is not None
+            and existing.state in ACTIVE
+            and (fence is None or fence.expires_at <= _clock(db))
+        ):
+            raise HTTPException(403, "An active agreement is required")
         return existing.result
+    if approval.required_agreement_digest is not None:
+        if fence is None or fence.expires_at <= _clock(db):
+            raise HTTPException(403, "An active agreement is required")
+        if (
+            len(_canonical(request.input)) > fence.limits.max_input_bytes
+            or request.deadline > fence.expires_at
+        ):
+            raise RPCError(-32602, "Task exceeds agreement input or validity limits")
     if receipt_enabled and (
         not settings.execution_receipts
         or db.get(AgentIdentityKeyState, approval.recipient_agent_id) is None
@@ -265,6 +309,7 @@ def _reserve(db: Session, grant: PeerGrant, approval: PeerApproval, raw: object)
         task_input=request.input,
         deadline=request.deadline,
         grant_id=grant.id,
+        required_agreement_digest=approval.required_agreement_digest,
     )
     task.result = _task_result(task, "submitted")
     db.add(task)
@@ -299,6 +344,7 @@ def _owned_tasks(approval: PeerApproval):
         A2ATask.caller_root == approval.caller_root,
         A2ATask.recipient_agent_id == approval.recipient_agent_id,
         A2ATask.expires_at > func.clock_timestamp(),
+        A2ATask.required_agreement_digest == approval.required_agreement_digest,
         *membership,
     )
 
@@ -390,10 +436,12 @@ def dispatch(token: str, rpc: RPCRequest, *, native: bool = False) -> dict:
             # and unique ownership/message namespace across both paths.
             if rpc.method in ("message/send", "tasks/cancel"):
                 db.execute(text("LOCK TABLE a2a_tasks IN SHARE ROW EXCLUSIVE MODE"))
-            matched = _grant(db, _bearer_condition(token))
+            matched = _grant(
+                db, _bearer_condition(token), enforce_agreement=rpc.method == "message/send"
+            )
             if matched is None:
                 raise HTTPException(401, "Invalid A2A peer credential")
-            grant, approval = matched
+            grant, approval, fence = matched
             consume_grant(
                 grant.id,
                 settings.preview_task_rate_per_grant,
@@ -412,7 +460,7 @@ def dispatch(token: str, rpc: RPCRequest, *, native: bool = False) -> dict:
                     raise HTTPException(403, "Credential is not authorized for this A2A method")
                 consume("tasks", settings.preview_tasks_per_second, 1, db=db)
                 if rpc.method == "message/send":
-                    result = _reserve(db, grant, approval, rpc.params)
+                    result = _reserve(db, grant, approval, rpc.params, fence)
                 elif rpc.method == "tasks/list":
                     result = _list_tasks(db, approval, rpc.params)
                 else:
@@ -440,6 +488,7 @@ class Claim:
     data: dict
     deadline: datetime
     scoped: bool = False
+    execution_budget: int | None = None
 
 
 def claim() -> Claim | None:
@@ -469,7 +518,7 @@ def claim() -> Claim | None:
         ).one_or_none()
         if candidate is None:
             return None
-        matched = _grant(db, PeerGrant.id == candidate.grant_id)
+        matched = _grant(db, PeerGrant.id == candidate.grant_id, enforce_agreement=True)
         task = db.scalar(
             select(A2ATask)
             .where(A2ATask.id == candidate.id, *eligible)
@@ -482,6 +531,13 @@ def claim() -> Claim | None:
             return None
         if not _authorized_start(db, task, matched):
             return None
+        fence = matched[2]
+        if fence is not None:
+            task.execution_expires_at = min(
+                _clock(db) + timedelta(seconds=fence.limits.max_execution_seconds),
+                fence.expires_at,
+                task.deadline,
+            )
         task.attempt = uuid4()
         task.state = RECEIPT_WORK if task.state == RECEIPT_QUEUE else "working"
         task.result = _task_result(task, "working")
@@ -490,17 +546,43 @@ def claim() -> Claim | None:
             task.attempt,
             _skill(task),
             task.task_input,
-            task.deadline,
+            task.execution_expires_at or task.deadline,
             scoped=task.authority_digest is not None,
+            execution_budget=fence.limits.max_execution_seconds if fence else None,
         )
 
 
 def _authorized_start(db: Session, task: A2ATask, matched) -> bool:
-    if task.deadline <= _clock(db):
+    now = _clock(db)
+    if task.deadline <= now:
         _terminal(task, "failed")
         return False
     if matched is not None:
-        grant, approval = matched
+        grant, approval, fence = matched
+        bound = task.required_agreement_digest
+        if bound != approval.required_agreement_digest or (
+            bound is not None
+            and (
+                fence is None
+                or fence.expires_at <= now
+                or (
+                    task.state != RECEIPT_SIGNING
+                    and (
+                        (
+                            task.state in WORKING
+                            and (
+                                task.execution_expires_at is None
+                                or task.execution_expires_at <= now
+                            )
+                        )
+                        or task.task_input is None
+                        or len(_canonical(task.task_input)) > fence.limits.max_input_bytes
+                    )
+                )
+            )
+        ):
+            _terminal(task, "rejected")
+            return False
         if (
             _enabled(approval, _skill(task))
             and task.authority_digest
@@ -538,7 +620,7 @@ def authorize_start(claimed: Claim) -> bool:
         grant_id = db.scalar(select(A2ATask.grant_id).where(*_working(claimed)))
         if grant_id is None:
             return False
-        matched = _grant(db, PeerGrant.id == grant_id)
+        matched = _grant(db, PeerGrant.id == grant_id, enforce_agreement=True)
         task = db.scalar(select(A2ATask).where(*_working(claimed)).with_for_update())
         return task is not None and _authorized_start(db, task, matched)
 
@@ -561,7 +643,11 @@ def finish(claimed: Claim, artifact: dict | None) -> bool:
         if provenance is None:
             return False
         scoped = provenance.authority_digest is not None
-        matched = _grant(db, PeerGrant.id == provenance.grant_id) if scoped else None
+        matched = (
+            _grant(db, PeerGrant.id == provenance.grant_id, enforce_agreement=True)
+            if scoped
+            else None
+        )
         task = db.scalar(select(A2ATask).where(*_working(claimed)).with_for_update())
         if task is None:
             return False
@@ -570,6 +656,9 @@ def finish(claimed: Claim, artifact: dict | None) -> bool:
         if artifact is not None:
             try:
                 artifact = validate_typed_output(_skill(task), artifact)
+                fence = matched[2] if matched else None
+                if fence is not None and len(_canonical(artifact)) > fence.limits.max_output_bytes:
+                    artifact = None
             except (ValueError, TypeError):
                 artifact = None
         if artifact is None or task.deadline <= _clock(db):
@@ -584,11 +673,15 @@ def finish(claimed: Claim, artifact: dict | None) -> bool:
 
 
 def _stage_receipt(db: Session, task: A2ATask, artifact: dict, matched) -> bool:
-    _, approval = matched
+    _, approval, fence = matched
     authority = scoped_policy(approval)
     executor = db.get(AgentIdentityKeyState, task.recipient_agent_id, with_for_update=True)
     now = _clock(db)
-    if executor is None or now >= task.deadline:
+    if (
+        executor is None
+        or now >= task.deadline
+        or (fence is not None and (now >= fence.expires_at or now >= task.execution_expires_at))
+    ):
         _terminal(task, "failed")
         return False
     receipt = ReceiptPayload(
@@ -628,7 +721,12 @@ def _publish_scoped(
     matched,
     receipt: SignedExecutionReceipt | None = None,
 ) -> bool:
-    grant, approval = matched
+    grant, approval, fence = matched
+    agreement_time = []
+    if fence is not None:
+        agreement_time.append(func.clock_timestamp() < fence.expires_at)
+        if task.state != RECEIPT_SIGNING:
+            agreement_time.append(func.clock_timestamp() < task.execution_expires_at)
     result = _task_result(task, "completed", artifact)
     if receipt is not None:
         result["metadata"] = {"agentCommonsExecutionReceipt": receipt.model_dump(mode="json")}
@@ -640,6 +738,7 @@ def _publish_scoped(
             A2ATask.attempt == task.attempt,
             A2ATask.deadline > func.clock_timestamp(),
             func.clock_timestamp() < grant.expires_at,
+            *agreement_time,
             select(RemoteAgentReference.location_expires_at)
             .where(RemoteAgentReference.id == approval.reference_id)
             .scalar_subquery()
@@ -669,13 +768,13 @@ def finalize_receipt(db: Session, owner: UUID, task_id: UUID, signature: Receipt
     grant_id = db.scalar(select(A2ATask.grant_id).where(*match))
     if grant_id is None:
         raise HTTPException(404, "Receipt candidate unavailable")
-    matched = _grant(db, PeerGrant.id == grant_id)
+    matched = _grant(db, PeerGrant.id == grant_id, enforce_agreement=True)
     task = db.scalar(select(A2ATask).where(*match).with_for_update())
     if task is None:
         raise HTTPException(404, "Receipt candidate unavailable")
     if not _authorized_start(db, task, matched):
         return False
-    _, approval = matched
+    _, approval, fence = matched
     authority = scoped_policy(approval)
     candidate = task.receipt_candidate
     try:
@@ -684,6 +783,7 @@ def finalize_receipt(db: Session, owner: UUID, task_id: UUID, signature: Receipt
         executor = db.get(AgentIdentityKeyState, owner, with_for_update=True)
         if (
             executor is None
+            or (fence is not None and len(_canonical(artifact)) > fence.limits.max_output_bytes)
             or signature.receipt_id != receipt.receipt_id
             or (receipt.executor_root, receipt.controller, receipt.identity_sequence)
             != (executor.root_fingerprint, executor.current_public_key_multibase, executor.sequence)

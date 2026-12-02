@@ -14,6 +14,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from agent_commons.agreement_execution import agreement_terms, lock_agreement
 from agent_commons.authority import ExecutionAuthority, inline_authority
 from agent_commons.collaboration import SkillScopes, validate_typed_request
 from agent_commons.config import A2ATaskPeer, settings
@@ -130,6 +131,7 @@ def approve_peer(
     lifetime_hours: int = 1,
     skills: list[str] | None = None,
     authority: ExecutionAuthority | None = None,
+    require_agreement: bool = False,
 ) -> UUID:
     if not settings.a2a_database_grants:
         raise ValueError("Database grant mode must be enabled")
@@ -147,14 +149,29 @@ def approve_peer(
         or not 1 <= lifetime_hours <= 24
     ):
         raise ValueError("Specify allowed methods and a grant lifetime of 1–24 hours")
-    approval = db.scalar(
+    binding = None
+    if require_agreement:
+        if not settings.agreement_execution or authority is None or not authority.agreement_sha256:
+            raise ValueError("Agreement execution and exact scoped authority are required")
+        binding = authority.agreement_sha256
+        head = lock_agreement(db, recipient, binding)
+        if head is None or head.state not in ("accepted", "active"):
+            raise ValueError("The agreement is not the accepted head")
+        terms = agreement_terms(db, head, binding, expected_root, authority)
+        if head.caller_reference_id != reference_id or terms.valid_until <= _now(db).timestamp():
+            raise ValueError(
+                "The accepted agreement is expired or has a different caller reference"
+            )
+    approval = db.scalars(
         select(PeerApproval)
         .where(
             PeerApproval.caller_root == expected_root,
             PeerApproval.recipient_agent_id == recipient,
+            PeerApproval.required_agreement_digest == binding,
         )
         .with_for_update()
-    )
+        .execution_options(populate_existing=True)
+    ).one_or_none()
     lineage = _reference(db, reference_id, expected_root)
     agent = db.get(Agent, recipient)
     if agent is None:
@@ -172,7 +189,12 @@ def approve_peer(
     ):
         raise ValueError("Scoped authority does not match the configured inline policy")
     if approval is None:
-        approval = PeerApproval(id=uuid4(), caller_root=expected_root, recipient_agent_id=recipient)
+        approval = PeerApproval(
+            id=uuid4(),
+            caller_root=expected_root,
+            recipient_agent_id=recipient,
+            required_agreement_digest=binding,
+        )
         db.add(approval)
     else:
         db.execute(
