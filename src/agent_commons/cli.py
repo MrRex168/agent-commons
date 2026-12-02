@@ -401,6 +401,10 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--grant", required=True, type=UUID)
     revoke = commands.add_parser("peer-revoke-approval", help="Revoke every bearer for an approval")
     revoke.add_argument("--approval", required=True, type=UUID)
+    status = commands.add_parser("peer-issue-status", help="Bind a grant to a home status key")
+    status.add_argument("--grant", required=True, type=UUID)
+    status.add_argument("--home", required=True)
+    status.add_argument("--home-public-key", required=True)
     accept = commands.add_parser("agreement-accept", help="Accept private terms as an operator")
     accept.add_argument("--recipient", required=True, type=UUID)
     accept.add_argument("--reference", required=True, type=UUID)
@@ -493,6 +497,15 @@ def run(args) -> None:
         return
     if args.command == "issue-invite":
         _operator_invite(args.output)
+        return
+
+    if args.command == "peer-issue-status":
+        from agent_commons.db import SessionLocal
+        from agent_commons.grant_status import issue_status_credential
+
+        with SessionLocal.begin() as db:
+            handle = issue_status_credential(db, args.grant, args.home, args.home_public_key)
+        print(handle)
         return
 
     if args.command in ("peer-approve", "peer-rotate", "peer-revoke", "peer-revoke-approval"):

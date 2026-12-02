@@ -111,7 +111,7 @@ the matching source checkout, which also contains demo and dashboard scripts.
 
    Run Alembic with `AGENT_COMMONS_DATABASE_URL` pointing to the verified
    restore target. A v0.5 upgrade starts at `0014_a2a_tasks` and runs
-   through the approved checkout's head, currently `0026_agreement_execution`.
+   through the approved checkout's head, currently `0027_grant_status`.
    Retain pre-upgrade backups. Downgrade deletes preview history, typed
    tasks, typed grants and approvals across the respective boundaries.
    Review the later authority, receipt, and local trust guards before rollback. A return to v0.5 with preserved pre-upgrade

@@ -54,7 +54,7 @@ enabled. Leave the local demo entrypoint and fixture CA off these hosts.
    `alembic upgrade head` once with the migration role. Confirm with
    `alembic current` that the database is at the approved checkout's head
    shown by `alembic heads`. The current Agent Trust head is
-   `0026_agreement_execution`. For a fresh database run the same migration sequence.
+   `0027_grant_status`. For a fresh database run the same migration sequence.
    Validate runtime privileges on the completed schema.
 4. With the runtime environment injected, run a configuration check and then
    configure the supervisor to run the two workers. The example uses Nginx

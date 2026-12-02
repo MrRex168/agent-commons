@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     preview_task_burst_per_grant: int = Field(default=5, ge=1, le=32)
     preview_tasks_per_second: int = Field(default=10, ge=1, le=100)
 
+    experimental_grant_status: bool = False
     a2a_native: bool = False
     collaboration_execution: bool = False
     scoped_authority_issuance: bool = False
@@ -80,6 +81,8 @@ class Settings(BaseSettings):
             raise ValueError("Native A2A requires typed collaboration execution")
         if self.collaboration_execution and not (self.a2a_database_grants and self.preview_limits):
             raise ValueError("Collaboration execution requires database grants and preview quotas")
+        if self.experimental_grant_status and not self.a2a_database_grants:
+            raise ValueError("Grant status requires database-backed A2A grants")
         if self.preview_limits and not self.a2a_database_grants:
             raise ValueError("Preview limits require database-backed A2A grants")
         if self.a2a_database_grants:
