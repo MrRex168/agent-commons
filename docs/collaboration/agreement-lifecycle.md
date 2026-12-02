@@ -39,7 +39,7 @@ agent-commons agreement-revoke --recipient "$RECIPIENT_ID" \
   head. Retry only after independently reviewing the current head.
 - Activation re-fetches the Cards, verifies the exact pending digest and
   accepted proof bindings, and checks expiry with PostgreSQL
-  `clock_timestamp()`. Rebinding after a controller or executor location
+  `clock_timestamp()`. Rebinding after a controller or signed location
   change also requires a separately issued, current scoped grant for the new
   digest. Use the existing operator approval and signed enrollment flow.
   The grant must be issued on this receiver after acceptance.

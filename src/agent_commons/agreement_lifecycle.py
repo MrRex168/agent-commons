@@ -267,6 +267,7 @@ def accept_agreement(
             old.caller_epoch != terms.caller_epoch
             or old.executor_epoch != terms.executor_epoch
             or old.executor_location_sequence != terms.executor_location_sequence
+            or head.caller_location_digest != cards[0].signed.authorization.digest()
         )
     head.revision = terms.revision
     head.state = "accepted"

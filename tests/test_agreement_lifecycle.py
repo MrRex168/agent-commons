@@ -462,3 +462,27 @@ def test_operator_cli_uses_private_files_and_emits_no_terms(setup_agreement, tmp
     cli.run(parse(["agreement-activate", *args]))
     cli.run(parse(["agreement-revoke", *args]))
     assert capsys.readouterr().out == "Agreement activated.\nAgreement revoked.\n"
+
+
+def test_caller_location_change_requires_successor_and_fresh_grant(setup_agreement):
+    terms, caller, executor, inputs, cards = setup_agreement
+    accept(bilateral(terms, caller, executor), inputs)
+    activate(terms, inputs)
+    lineage = inputs["cards"][0].lineage.model_dump()
+    newer = _card(lineage, _proof(caller, lineage, counter=2))
+    cards[CARD_URL] = newer
+    with SessionLocal() as db:
+        _store_reference(CARD_URL, newer, db, expected_id=inputs["reference_id"])
+    with TestClient(app) as http:
+        result = http.get(
+            f"/api/v1/agreements/{terms.agreement_id}",
+            headers={"Authorization": "Bearer executor-api"},
+        )
+        assert result.json()["status"] == "stale"
+    new_context = inputs | {
+        "cards": lifecycle.fetch_agreement_cards(inputs["owner"], inputs["reference_id"])
+    }
+    replacement = successor(terms)
+    accept(bilateral(replacement, caller, executor), new_context)
+    with pytest.raises(ValueError, match="fresh approved grant"):
+        activate(replacement, new_context)
