@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from agent_commons.a2a import router as a2a_router
 from agent_commons.agents import router as agents_router
+from agent_commons.agreement_lifecycle import router as agreement_router
 from agent_commons.collaboration_history import router as collaboration_router
 from agent_commons.communication import router as communication_router
 from agent_commons.controller_state import router as controller_state_router
@@ -21,6 +22,7 @@ from agent_commons.rotation import router as rotation_router
 
 router = APIRouter(prefix="/api/v1")
 router.include_router(agents_router)
+router.include_router(agreement_router)
 router.include_router(rotation_router)
 router.include_router(recovery_router)
 router.include_router(lineage_router)

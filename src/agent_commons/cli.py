@@ -212,6 +212,50 @@ def _operator_peer(args) -> None:
         print(f"Enrollment approval: {approval_id}")
 
 
+def _operator_agreement(args) -> None:
+    from agent_commons.agreement_lifecycle import (
+        accept_agreement,
+        activate_agreement,
+        activation_reference,
+        fetch_agreement_cards,
+        revoke_agreement,
+    )
+    from agent_commons.agreements import ServiceDescriptor, SignedAgreement
+    from agent_commons.db import SessionLocal
+
+    if args.command == "agreement-accept":
+        signed = SignedAgreement.from_wire(_read(args.document))
+        service = ServiceDescriptor.from_wire(_read(args.service))
+        predecessor = (
+            SignedAgreement.from_wire(_read(args.migrated_predecessor))
+            if args.migrated_predecessor
+            else None
+        )
+        cards = fetch_agreement_cards(args.recipient, args.reference)
+        with SessionLocal.begin() as db:
+            digest = accept_agreement(
+                db,
+                owner=args.recipient,
+                reference_id=args.reference,
+                expected_caller_root=args.caller_root,
+                service=service,
+                signed=signed,
+                cards=cards,
+                migrated_predecessor=predecessor,
+            )
+        print(f"Accepted agreement: {digest}")
+    elif args.command == "agreement-activate":
+        reference = activation_reference(args.recipient, args.agreement)
+        cards = fetch_agreement_cards(args.recipient, reference)
+        with SessionLocal.begin() as db:
+            activate_agreement(db, args.recipient, args.agreement, args.digest, cards)
+        print("Agreement activated.")
+    else:
+        with SessionLocal.begin() as db:
+            revoke_agreement(db, args.recipient, args.agreement, args.digest)
+        print("Agreement revoked.")
+
+
 def _cli_authority(args):
     if args.scoped_skill is None:
         if args.agreement_sha256 is not None:
@@ -355,6 +399,18 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--grant", required=True, type=UUID)
     revoke = commands.add_parser("peer-revoke-approval", help="Revoke every bearer for an approval")
     revoke.add_argument("--approval", required=True, type=UUID)
+    accept = commands.add_parser("agreement-accept", help="Accept private terms as an operator")
+    accept.add_argument("--recipient", required=True, type=UUID)
+    accept.add_argument("--reference", required=True, type=UUID)
+    accept.add_argument("--caller-root", required=True)
+    accept.add_argument("--service", required=True, type=Path)
+    accept.add_argument("--document", required=True, type=Path)
+    accept.add_argument("--migrated-predecessor", type=Path)
+    for name in ("agreement-activate", "agreement-revoke"):
+        operation = commands.add_parser(name, help="Update the exact agreement head as an operator")
+        operation.add_argument("--recipient", required=True, type=UUID)
+        operation.add_argument("--agreement", required=True, type=UUID)
+        operation.add_argument("--digest", required=True)
     send = commands.add_parser("task-send", help="Send a Text Statistics task from stdin")
     send.add_argument("--grant", required=True, type=UUID)
     send.add_argument("--message-id")
@@ -439,6 +495,10 @@ def run(args) -> None:
 
     if args.command in ("peer-approve", "peer-rotate", "peer-revoke", "peer-revoke-approval"):
         _operator_peer(args)
+        return
+
+    if args.command in ("agreement-accept", "agreement-activate", "agreement-revoke"):
+        _operator_agreement(args)
         return
 
     with _directory(args.config) as directory:
