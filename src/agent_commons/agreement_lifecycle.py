@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
@@ -376,7 +377,7 @@ def _status(db: Session, head: AgreementHead, terms: AgreementTerms, now: dateti
 def read_agreement(
     agreement_id: UUID,
     response: Response,
-    revision: int | None = None,
+    revision: Annotated[int | None, Query(ge=1, le=2**31 - 1)] = None,
     agent: Agent = Depends(get_current_agent),
     db: Session = Depends(get_db),
 ) -> dict:

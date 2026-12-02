@@ -172,6 +172,7 @@ def test_operator_lifecycle_and_private_rest(setup_agreement):
         pending = http.get(route, headers=auth)
         assert pending.json()["status"] == "accepted"
         assert pending.headers["Cache-Control"] == "private, no-store"
+        assert http.get(route + "?revision=2147483648", headers=auth).status_code == 422
         assert http.post(route, headers=auth).status_code == 405
         activate(terms, inputs)
         assert http.get(route, headers=auth).json()["status"] == "active"
