@@ -147,6 +147,28 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Prove local Agreement-Bound Collaboration Live
+        env:
+          AGENT_COMMONS_DEMO_DATABASE_URL: postgresql://agent_commons:agent_commons@127.0.0.1:5432/postgres
+        run: |
+          demo_status=0
+          python -m scripts.agent_agreement_live > agent-agreement-live.json || demo_status=$?
+          python -m scripts.agent_trust_acceptance --agreement --demo agent-agreement-live.json > agreement-acceptance.json
+          python -m scripts.agent_trust_acceptance --agreement --demo agent-agreement-live.json --markdown > agreement-acceptance.md
+          exit "$demo_status"
+
+      - name: Upload sanitized agreement evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-agreement-live
+          path: |
+            agent-agreement-live.json
+            agreement-acceptance.json
+            agreement-acceptance.md
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Test the upstream A2A 0.3 and 1.0 SDK
         env:
           AGENT_COMMONS_A2A_SDK_SPIKE: "1"
