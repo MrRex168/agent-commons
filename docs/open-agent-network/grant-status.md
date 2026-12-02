@@ -85,7 +85,9 @@ contains task credentials, scopes, agreement terms, or grant metadata.
   Revocation can race an in-flight request. The receiver still checks
   task authorization at dispatch. Migration or rotation invalidates the
   status binding once reflected in the receiver's local agent state or
-  its verified caller reference. This does not provide global discovery
+  its verified caller reference. A status check that observes a different
+  valid signed location permanently invalidates the old handle. Reposting
+  an earlier Card cannot reactivate it. This does not provide global discovery
   of moves that the receiver has never observed.
 - Status work uses a separate ingress quota transaction, a signature
   lookup and authenticated quota transaction, and an authoritative state

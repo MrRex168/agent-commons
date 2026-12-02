@@ -26,6 +26,7 @@ def upgrade():
         sa.Column("caller_location", sa.String(64), nullable=False),
         sa.Column("recipient_location", sa.String(64), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("invalidated", sa.Boolean(), nullable=False),
         sa.Column("nonces", JSONB(), nullable=False),
     )
 

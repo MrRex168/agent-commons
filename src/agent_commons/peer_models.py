@@ -95,4 +95,5 @@ class GrantStatusCredential(Base):
     caller_location: Mapped[str] = mapped_column(sa.String(64))
     recipient_location: Mapped[str] = mapped_column(sa.String(64))
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
+    invalidated: Mapped[bool]
     nonces: Mapped[dict[str, int]] = mapped_column(JSONB)

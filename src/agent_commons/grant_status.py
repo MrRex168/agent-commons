@@ -112,6 +112,15 @@ def issue_status_credential(db: Session, grant_id: UUID, home: str, home_key: st
     if approval is None or grant is None:
         raise _denied()
     caller_location, recipient_location = _bindings(db, grant, approval, home)
+    previous = db.scalar(
+        select(GrantStatusCredential).where(GrantStatusCredential.grant_id == grant_id)
+    )
+    if previous and (
+        previous.invalidated
+        or (previous.caller_location, previous.recipient_location)
+        != (caller_location, recipient_location)
+    ):
+        raise _denied()
     credential_id = uuid4()
     db.execute(delete(GrantStatusCredential).where(GrantStatusCredential.grant_id == grant_id))
     db.add(
@@ -123,6 +132,7 @@ def issue_status_credential(db: Session, grant_id: UUID, home: str, home_key: st
             caller_location=caller_location,
             recipient_location=recipient_location,
             expires_at=grant.expires_at,
+            invalidated=False,
             nonces={},
         )
     )
@@ -145,7 +155,7 @@ def _verify_request(db: Session, credential_id: UUID, stamp: int, nonce: UUID, s
     return row.grant_id
 
 
-def _status(db: Session, credential_id: UUID, grant_id: UUID, stamp: int, nonce: UUID) -> None:
+def _status(db: Session, credential_id: UUID, grant_id: UUID, stamp: int, nonce: UUID) -> bool:
     # Match the enrollment mutation lock order: approval, grant, then credential.
     approval_id = db.scalar(select(PeerGrant.approval_id).where(PeerGrant.id == grant_id))
     if approval_id is None:
@@ -156,6 +166,7 @@ def _status(db: Session, credential_id: UUID, grant_id: UUID, stamp: int, nonce:
     now = _now(db)
     if (
         row is None
+        or row.invalidated
         or row.grant_id != grant_id
         or grant is None
         or approval is None
@@ -169,8 +180,10 @@ def _status(db: Session, credential_id: UUID, grant_id: UUID, stamp: int, nonce:
     if str(nonce) in nonces or len(nonces) >= MAX_NONCES:
         raise _denied()
     if _bindings(db, grant, approval, row.home) != (row.caller_location, row.recipient_location):
-        raise _denied()
+        row.invalidated = True
+        return False
     row.nonces = {**nonces, str(nonce): stamp}
+    return True
 
 
 @router.post(PATH, status_code=204, include_in_schema=False)
@@ -203,7 +216,9 @@ def grant_status(request: Request) -> Response:
         with SessionLocal.begin() as db:
             db.execute(text("SET LOCAL statement_timeout = '1s'"))
             db.execute(text("SET LOCAL lock_timeout = '250ms'"))
-            _status(db, credential_id, grant_id, stamp, nonce)
+            active = _status(db, credential_id, grant_id, stamp, nonce)
+        if not active:
+            raise _denied()
     except SQLAlchemyError:
         raise HTTPException(503, "Grant status unavailable") from None
     except (HTTPException, ValueError) as exc:

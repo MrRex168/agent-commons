@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
@@ -236,3 +236,20 @@ def test_disabled_status_does_not_consume_quota(status_peer, monkeypatch):
     assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 404
     with SessionLocal() as db:
         assert db.get(PreviewQuota, "grant-status-ingress") is None
+
+
+def test_observed_location_change_cannot_reactivate_via_older_card(status_peer):
+    http, peer = status_peer
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    profile = http.get("/api/v1/agents/me/profile", headers=auth).json()
+    demo.publish(http, peer.node, peer.recipient, 2)
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 403
+    restored = http.put(
+        "/api/v1/agents/me/profile", headers=auth, json={"metadata": profile["metadata"]}
+    )
+    assert restored.status_code == 200
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 403
+    with pytest.raises(HTTPException), SessionLocal.begin() as db:
+        grant_status.issue_status_credential(
+            db, UUID(peer.grant["grant_id"]), HOME, peer.public_key
+        )
