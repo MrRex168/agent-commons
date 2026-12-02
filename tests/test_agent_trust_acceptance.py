@@ -73,3 +73,48 @@ def test_mismatched_evidence_is_rejected(invalid):
         recorded_demo = demo(profile=None)
     with pytest.raises(ValueError, match="evidence does not match"):
         report(SHA, recorded_demo, recorded_ci)
+
+
+def test_agreement_report_keeps_migration_and_independent_gates_unpassed():
+    from scripts.agent_agreement_live import AgreementEvidence, AgreementProfile
+
+    profile = AgreementProfile(
+        protocols=("0.3", "1.0"),
+        completed_receipts=2,
+        input_limit_rejected=True,
+        wrong_authority_rejected=True,
+        private_read_verified=True,
+        independent_context_verified=True,
+        independent_policy_verified=True,
+        revoked_submission_rejected=True,
+        unpublished_receipt_rejected=True,
+        completed_receipt_retained=True,
+        historical_replay_preserved=True,
+    )
+    recording = AgreementEvidence(
+        tested_commit=SHA, environment="disposable-loopback-https", status="PASS", profile=profile
+    )
+    result = report(SHA, recording, workflow(), agreement=True)
+    assert result["gates"]["local_demo"]["status"] == "PASS"
+    assert result["gates"]["local_demo"]["actual_result"]["completed_receipts"] == 2
+    assert result["gates"]["local_agreement_migration"]["status"] == "NOT RUN"
+    assert "Agreement-Bound Collaboration Live" in markdown(result)
+    assert all(
+        entry["status"] == "BLOCKED"
+        for key, entry in result["gates"].items()
+        if key.startswith("independent_")
+    )
+    with pytest.raises(ValueError, match="evidence does not match"):
+        report(SHA, recording)
+    with pytest.raises(ValueError):
+        AgreementProfile.model_validate(profile.model_dump() | {"private_terms": "not evidence"})
+
+
+def test_missing_or_failed_agreement_demo_has_no_success_profile():
+    from scripts.agent_agreement_live import AgreementEvidence
+
+    failed = AgreementEvidence(
+        tested_commit=SHA, environment="disposable-loopback-https", status="FAIL", profile=None
+    )
+    assert report(SHA, agreement=True)["gates"]["local_demo"]["status"] == "NOT RUN"
+    assert report(SHA, failed, agreement=True)["gates"]["local_demo"]["status"] == "FAIL"

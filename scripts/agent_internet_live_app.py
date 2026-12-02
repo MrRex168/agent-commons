@@ -96,3 +96,13 @@ def dispatch(
         return response.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(502, "Enrolled peer task request failed") from exc
+
+
+if __name__ == "__main__":
+    import sys
+
+    from agent_commons.cli import main
+
+    if len(sys.argv) < 2 or sys.argv[1] not in {"agreement-accept", "agreement-activate"}:
+        raise SystemExit("This fixture only supports agreement Card verification commands")
+    main()

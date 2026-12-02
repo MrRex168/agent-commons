@@ -127,7 +127,9 @@ def policy(root: str, receipt: ReceiptContext) -> TrustPolicy:
     )
 
 
-def approved_grant(http, sdk, a, b, requester, executor, reference, skills, native_card):
+def approved_grant(
+    http, sdk, a, b, requester, executor, reference, skills, native_card, *, agreement_digest=None
+):
     caller = resolve(http, executor, b, requester, a.name)
     require(caller["root_fingerprint"] == a.root, "Operator caller root mismatch")
     approval = UUID(
@@ -144,10 +146,15 @@ def approved_grant(http, sdk, a, b, requester, executor, reference, skills, nati
             b.agent_id,
             "--scoped-skill",
             SKILL,
+            *(
+                ("--require-agreement", "--agreement-sha256", agreement_digest)
+                if agreement_digest is not None
+                else ()
+            ),
             *[part for scope in SCOPES for part in ("--scope", scope)],
         ).removeprefix("Enrollment approval: ")
     )
-    authority = inline_authority(UUID(b.agent_id), SKILL)
+    authority = inline_authority(UUID(b.agent_id), SKILL, agreement_digest)
     grant = sdk.enroll_dispatch_peer(
         a.key,
         approval_id=approval,
@@ -459,7 +466,7 @@ def c_sdk_records(copies):
     return {item["record_id"] for copy in copies for item in copy["evidence"]}
 
 
-def run(admin_dsn: str) -> Profile:
+def run(admin_dsn: str, *, server_class=TrustServer, demonstration=demonstrate):
     with TemporaryDirectory(prefix="agent-trust-live-") as directory:
         cert, key, tls = make_tls(Path(directory))
         with isolated_databases(admin_dsn, LABELS) as databases, ExitStack() as resources:
@@ -467,10 +474,10 @@ def run(admin_dsn: str) -> Profile:
                 httpx.Client(verify=tls, trust_env=False, follow_redirects=False, timeout=10)
             )
             nodes = {
-                label: TrustServer.provision(resources, database)
+                label: server_class.provision(resources, database)
                 for label, database in databases.items()
             }
-            return demonstrate(http, nodes, cert, key, tls)
+            return demonstration(http, nodes, cert, key, tls)
 
 
 def main() -> None:

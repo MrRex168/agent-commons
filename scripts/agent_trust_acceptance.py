@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from scripts.agent_agreement_live import AgreementEvidence
 from scripts.agent_trust_live import DemoEvidence, tested_commit
 
 
@@ -31,9 +32,11 @@ def gate(requirement, environment, commit, procedure, result, evidence, limitati
     )
 
 
-def report(commit, demo=None, workflow=None, *, demo_evidence=None):
+def report(commit, demo=None, workflow=None, *, demo_evidence=None, agreement=False):
     if demo is not None and (
-        demo.tested_commit != commit or (demo.status == "PASS") != (demo.profile is not None)
+        demo.tested_commit != commit
+        or (demo.status == "PASS") != (demo.profile is not None)
+        or isinstance(demo, AgreementEvidence) != agreement
     ):
         raise ValueError("Local demonstration evidence does not match the tested commit or status")
     if workflow is not None and workflow.headSha != commit:
@@ -43,7 +46,7 @@ def report(commit, demo=None, workflow=None, *, demo_evidence=None):
         automation_status = {"success": "PASS", "failure": "FAIL"}.get(
             workflow.conclusion, "NOT RUN"
         )
-    return {
+    document = {
         "version": 1,
         "reviewed_commit": commit,
         "gates": {
@@ -60,10 +63,18 @@ def report(commit, demo=None, workflow=None, *, demo_evidence=None):
                 automation_status,
             ),
             "local_demo": gate(
-                "Three-agent trust lifecycle with A2A 0.3 and native 1.0",
+                (
+                    "Three-agent signed agreement lifecycle with A2A 0.3 and native 1.0"
+                    if agreement
+                    else "Three-agent trust lifecycle with A2A 0.3 and native 1.0"
+                ),
                 "Disposable loopback HTTPS, three PostgreSQL databases, one harness operator",
                 demo.tested_commit if demo else None,
-                "python -m scripts.agent_trust_live",
+                (
+                    "python -m scripts.agent_agreement_live"
+                    if agreement
+                    else "python -m scripts.agent_trust_live"
+                ),
                 demo.profile.model_dump(mode="json")
                 if demo and demo.profile
                 else ("Demonstration returned FAIL" if demo else "No demonstration supplied"),
@@ -106,10 +117,28 @@ def report(commit, demo=None, workflow=None, *, demo_evidence=None):
         "release_recommendation": "NO-GO pending independent acceptance and maintainer approval",
     }
 
+    if agreement:
+        document["profile"] = "agreement"
+        document["gates"]["local_agreement_migration"] = gate(
+            "Integrated signed agreement successor across receiver migration",
+            "Disposable loopback HTTPS",
+            None,
+            "Existing protocol and lifecycle successor regression tests cover constituent checks",
+            "Migration was outside this demo",
+            None,
+            "No distributed agreement cutover was exercised",
+            "NOT RUN",
+        )
+    return document
+
 
 def markdown(document: dict) -> str:
     lines = [
-        "# Agent Trust Live acceptance",
+        (
+            "# Agreement-Bound Collaboration Live acceptance"
+            if document.get("profile") == "agreement"
+            else "# Agent Trust Live acceptance"
+        ),
         "",
         f"Reviewed commit: `{document['reviewed_commit']}`",
     ]
@@ -135,16 +164,28 @@ def markdown(document: dict) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", type=Path)
+    parser.add_argument("--agreement", action="store_true", help="Read agreement live evidence")
     parser.add_argument("--automation", type=Path)
     parser.add_argument("--markdown", action="store_true")
     args = parser.parse_args()
     try:
-        demo = DemoEvidence.model_validate_json(args.demo.read_bytes()) if args.demo else None
+        model = AgreementEvidence if args.agreement else DemoEvidence
+        demo = None
+        if args.demo:
+            with args.demo.open("rb") as stream:
+                raw = stream.read(16_385)
+            if len(raw) > 16_384:
+                raise ValueError("Local evidence is too large")
+            demo = model.model_validate_json(raw)
         workflow = (
             Workflow.model_validate_json(args.automation.read_bytes()) if args.automation else None
         )
         document = report(
-            tested_commit(), demo, workflow, demo_evidence=args.demo.name if args.demo else None
+            tested_commit(),
+            demo,
+            workflow,
+            demo_evidence=args.demo.name if args.demo else None,
+            agreement=args.agreement,
         )
     except (OSError, ValueError):
         parser.error("Invalid or mismatched local acceptance evidence")

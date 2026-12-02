@@ -81,11 +81,11 @@ def local_dispatch(nodes, cert, *, native_cards=()):
         yield
 
 
-def local_command(node, skills, module, *args):
+def local_command(node, skills, module, *args, fixture_env=None):
     """Use the recipient's environment and existing operator/worker entry point."""
     result = subprocess.run(
         [sys.executable, "-m", module, *args],
-        env={**node.environment(), **collaboration_environment(skills)},
+        env={**node.environment(), **collaboration_environment(skills), **(fixture_env or {})},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
