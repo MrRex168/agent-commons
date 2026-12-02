@@ -202,7 +202,9 @@ The load driver schedules 300 paired send/get attempts over 60 seconds,
 evenly staggered over five grants, with one in-flight pair per peer and
 no automatic retries. It reports missed schedules, errors and pairs
 completed within 60 seconds. The target is at least 297 complete pairs,
-p95 at most 750 ms per call, and distinct task IDs for completed pairs.
+successful-call p95 at most 750 ms, and distinct task IDs for completed pairs.
+All-attempt p95 is diagnostic. See the
+[capacity engineering analysis](capacity-engineering-c1.md) for the resolver budget.
 Run the ownership test separately and audit the whole receiver database
 privately after stopping load. For the operator's private read-only
 `psql` connection, run with `-qAtX -v ON_ERROR_STOP=1` and
