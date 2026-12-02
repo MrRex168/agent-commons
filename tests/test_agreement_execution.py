@@ -364,3 +364,26 @@ def test_operator_rejects_nonmatching_signed_authority(bound, field):
                 authority=wrong,
                 require_agreement=True,
             )
+
+
+def test_agreement_required_approval_rejects_wrong_agreement_digest(bound):
+    terms, _, _, inputs, _, _, grant, _ = bound
+    wrong = grant.authority.model_copy(update={"agreement_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="not the accepted head"):
+        with SessionLocal.begin() as db:
+            approve_peer(
+                db,
+                reference_id=inputs["reference_id"],
+                expected_root=terms.caller_root,
+                recipient=inputs["owner"],
+                scopes=SCOPES,
+                authority=wrong,
+                require_agreement=True,
+            )
+    with SessionLocal() as db:
+        assert db.scalars(
+            select(PeerApproval.required_agreement_digest).where(
+                PeerApproval.recipient_agent_id == inputs["owner"],
+                PeerApproval.required_agreement_digest.is_not(None),
+            )
+        ).all() == [terms.digest()]
