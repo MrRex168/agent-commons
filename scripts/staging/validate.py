@@ -412,6 +412,7 @@ def _workload(report, peers, *, functional):
     receiver_429 = sum(len(sample.quota_reply_ms) for sample in samples)
     total_p95 = p95([ms for client in samples for ms in client.call_ms])
     successes = [ms for client in samples for ms in client.success_ms]
+    successful_p95 = p95(successes)
     counts = [len(completed) for completed, _, _ in results]
     report.data["metrics"].update(
         {
@@ -420,7 +421,7 @@ def _workload(report, peers, *, functional):
             "completed_pairs_per_peer": counts,
             "duration_seconds": round(monotonic() - start, 2),
             "call_p95_ms": total_p95,
-            "successful_call_p95_ms": p95(successes),
+            "successful_call_p95_ms": successful_p95,
             "resolution_p95_ms": p95([ms for client in samples for ms in client.refresh_ms]),
             "dispatch_p95_ms": p95([ms for client in samples for ms in client.rpc_ms]),
             "quota_response_p95_ms": p95(
@@ -436,8 +437,8 @@ def _workload(report, peers, *, functional):
     if not functional:
         passed = (
             len(ids) >= math.ceil(0.99 * PAIR_COUNT)
-            and total_p95 is not None
-            and total_p95 <= DEADLINE_MS
+            and successful_p95 is not None
+            and successful_p95 <= DEADLINE_MS
             and len(set(ids)) == len(ids)
         )
         return report.set("load", passed)

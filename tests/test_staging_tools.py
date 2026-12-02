@@ -135,12 +135,21 @@ def test_functional_schedule_preserves_capacity_schedule():
 @pytest.fixture
 def workload_fixture(monkeypatch):
     saved = {}
-    options = SimpleNamespace(resolver_429=False, receiver_429=0, latency=50, leak=False)
+    options = SimpleNamespace(
+        resolver_429=False,
+        receiver_429=0,
+        latency=50,
+        leak=False,
+        slow_successes=0,
+        failed_get_latency=None,
+    )
 
     class Client(validate.MeasuredClient):
         def __init__(self, peer):
             super().__init__("https://home.example", api_key="local-fixture-key")
             self.index = peer[0]
+            self.calls = 0
+            self.gets = 0
 
         def _verified_destination(self, approved):
             self.refresh_ms.append(10)
@@ -152,9 +161,13 @@ def workload_fixture(monkeypatch):
 
         def record(self):
             self.refresh_ms.append(10)
-            self.call_ms.append(options.latency)
+            self.calls += 1
+            latency = (
+                751 if self.index == 0 and self.calls <= options.slow_successes else options.latency
+            )
+            self.call_ms.append(latency)
             self.rpc_ms.append(40)
-            self.success_ms.append(options.latency)
+            self.success_ms.append(latency)
 
         def send_task(self, grant, text, *, message_id):
             if options.resolver_429:
@@ -178,6 +191,10 @@ def workload_fixture(monkeypatch):
             return saved[message_id][1]
 
         def get_task(self, grant, task_id):
+            self.gets += 1
+            if self.index == 0 and self.gets <= 3 and options.failed_get_latency is not None:
+                self.call_ms.append(options.failed_get_latency)
+                raise validate.CommonsError("Rejected")
             owner, task = next(item for item in saved.values() if item[1].id == task_id)
             if owner != self.index and not options.leak:
                 self.refresh_ms.append(10)
@@ -246,6 +263,25 @@ def test_capacity_rejects_296_pairs_even_when_latency_passes(workload_fixture):
     assert report.data["metrics"]["completed_pairs"] == 296
     assert report.data["metrics"]["receiver_429_responses"] == 4
     assert report.data["checks"]["functional"] == "not_executed"
+
+
+@pytest.mark.parametrize(
+    "slow_successes,failed_get_latency,successful_p95,all_attempt_p95,passed",
+    [(29, 900, 50, 751, True), (30, 50, 751, 50, False)],
+)
+def test_capacity_verdict_uses_successful_call_p95(
+    workload_fixture, slow_successes, failed_get_latency, successful_p95, all_attempt_p95, passed
+):
+    peers, options = workload_fixture
+    options.slow_successes = slow_successes
+    options.failed_get_latency = failed_get_latency
+    report = validate.Report("load")
+
+    assert validate.load(report, peers) is passed
+    assert report.data["checks"]["load"] == ("pass" if passed else "fail")
+    assert report.data["metrics"]["completed_pairs"] == 297
+    assert report.data["metrics"]["successful_call_p95_ms"] == successful_p95
+    assert report.data["metrics"]["call_p95_ms"] == all_attempt_p95
 
 
 def test_functional_duplicate_caller_fails_setup(workload_fixture):
