@@ -498,7 +498,29 @@ def test_preview_invalid_requests_and_instance_quota(enrollment, monkeypatch):
         assert db.scalar(select(func.count()).select_from(A2ATask)) == 1
 
 
-def test_preview_shared_burst_and_noisy_peer_across_processes(enrollment, tmp_path, caplog):
+def test_receiver_bucket_lock_contention_fails_closed(enrollment, monkeypatch):
+    http, approval_id, key, *_ = enrollment
+    grant = enrolled(http, approval_id, key)
+    monkeypatch.setattr(settings, "preview_limits", True)
+    with SessionLocal.begin() as db:
+        db.add(preview_limits.PreviewQuota(bucket="tasks", timestamps=[]))
+
+    # Hold the instance bucket from another transaction. This triggers an
+    # actual PostgreSQL lock timeout before task admission.
+    with SessionLocal.begin() as blocked:
+        blocked.get(preview_limits.PreviewQuota, "tasks", with_for_update=True)
+        response = call(http, grant["token"])
+        assert response.status_code == 503
+        assert "Retry-After" not in response.headers
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(A2ATask)) == 0
+        assert db.get(preview_limits.PreviewQuota, "tasks").timestamps == []
+
+
+@pytest.mark.parametrize("receiver_limit", [10, 12, 14])
+def test_preview_shared_burst_and_noisy_peer_across_processes(
+    enrollment, tmp_path, caplog, receiver_limit
+):
     http, approval_id, key, _, recipient, _ = enrollment
     noisy = enrolled(http, approval_id, key)
     good_key, good_public = _keypair()
@@ -518,7 +540,11 @@ def test_preview_shared_burst_and_noisy_peer_across_processes(enrollment, tmp_pa
             scopes=SCOPES,
         )
     good = enrolled(http, good_approval, good_key)
-    with live_workers(tmp_path, AGENT_COMMONS_PREVIEW_LIMITS="true") as (client, origins):
+    with live_workers(
+        tmp_path,
+        AGENT_COMMONS_PREVIEW_LIMITS="true",
+        AGENT_COMMONS_PREVIEW_TASKS_PER_SECOND=str(receiver_limit),
+    ) as (client, origins):
 
         def send(origin, grant, message_id):
             body = json.loads(json.dumps(TASK))
@@ -554,9 +580,11 @@ def test_preview_shared_burst_and_noisy_peer_across_processes(enrollment, tmp_pa
             print(f"Preview HTTPS smoke: {len(latencies)} calls, p95 {p95:.2f} ms")
 
             # Two eligible grants running on separate servers race for the
-            # tenth instance-wide slot in the same rolling second.
+            # final instance-wide slot in the same rolling second.
             with SessionLocal.begin() as db:
-                db.get(preview_limits.PreviewQuota, "tasks").timestamps = [datetime.now(UTC)] * 9
+                db.get(preview_limits.PreviewQuota, "tasks").timestamps = [datetime.now(UTC)] * (
+                    receiver_limit - 1
+                )
                 for grant in (noisy, good):
                     db.get(PeerGrant, UUID(grant["grant_id"])).rate_next_at = None
             left = pool.submit(send, origins[0], noisy, "last-noisy")
