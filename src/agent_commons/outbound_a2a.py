@@ -66,6 +66,7 @@ class BoundGrant(BaseModel):
 
     destination: DestinationApproval
     home_origin: str
+    protected_refresh_id: UUID | None = None
     grant: ScopedIssuedGrant | SkillIssuedGrant | IssuedGrant
     expires_at: AwareDatetime
     identity_sequence: int = Field(ge=0)

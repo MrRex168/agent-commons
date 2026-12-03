@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     preview_tasks_per_second: int = Field(default=10, ge=1, le=100)
 
     experimental_grant_status: bool = False
+    experimental_refresh_key_file: str | None = None
+    experimental_refresh_caller_per_minute: int = Field(default=132, ge=1, le=132)
+    experimental_refresh_caller_per_second: int = Field(default=4, ge=1, le=4)
+    experimental_refresh_home_per_minute: int = Field(default=660, ge=1, le=660)
+    experimental_refresh_home_per_second: int = Field(default=12, ge=1, le=12)
+    experimental_refresh_slots: int = Field(default=8, ge=1, le=8)
     a2a_native: bool = False
     collaboration_execution: bool = False
     scoped_authority_issuance: bool = False
@@ -81,6 +87,10 @@ class Settings(BaseSettings):
             raise ValueError("Native A2A requires typed collaboration execution")
         if self.collaboration_execution and not (self.a2a_database_grants and self.preview_limits):
             raise ValueError("Collaboration execution requires database grants and preview quotas")
+        if self.experimental_refresh_key_file:
+            https_audience(self.api_url)
+            if not self.preview_limits:
+                raise ValueError("Protected refresh requires preview quota enforcement")
         if self.experimental_grant_status and not self.a2a_database_grants:
             raise ValueError("Grant status requires database-backed A2A grants")
         if self.preview_limits and not self.a2a_database_grants:

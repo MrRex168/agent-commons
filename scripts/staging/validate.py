@@ -139,10 +139,10 @@ class MeasuredClient(CommonsClient):
                 self.refresh_status[exc.status] = self.refresh_status.get(exc.status, 0) + 1
             raise
 
-    def _verified_destination(self, approved):
+    def _verified_destination(self, approved, **kwargs):
         start = monotonic()
         try:
-            result = super()._verified_destination(approved)
+            result = super()._verified_destination(approved, **kwargs)
             self._resolved = True
             return result
         finally:
@@ -475,7 +475,10 @@ def _functional_setup(report, peers):
         grant = peer[1]
         with _client(peer) as client:
             try:
-                claim = client._verified_destination(grant.destination)
+                if getattr(grant, "protected_refresh_id", None) is not None:
+                    claim = client._dispatch_authorization(grant, "message/send")
+                else:
+                    claim = client._verified_destination(grant.destination)
             finally:
                 setup["setup_card_refreshes"] += len(client.refresh_ms)
                 setup["setup_resolution_429_responses"] += client.refresh_status.get(429, 0)

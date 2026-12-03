@@ -309,7 +309,7 @@ def _enroll_peer(args, directory: int, key: Ed25519PrivateKey, account: LocalAcc
                 scopes=args.scope,
                 **options,
             )
-        raw = grant.model_dump(mode="json")
+        raw = grant.model_dump(mode="json", exclude={"protected_refresh_id"})
         raw["token"] = grant.token.get_secret_value()
     name = f"peer-{grant.grant_id}.json"
     try:
@@ -331,6 +331,10 @@ def _task_command(args, directory: int, client: CommonsClient) -> None:
         raise CommonsError(
             "The credential file has no matching verified destination binding"
         ) from None
+    if args.protected_refresh is not None:
+        if grant.protected_refresh_id not in (None, args.protected_refresh):
+            raise CommonsError("Protected refresh binding differs from the stored binding")
+        grant = grant.model_copy(update={"protected_refresh_id": args.protected_refresh})
     if args.command == "task-send":
         try:
             text = sys.stdin.buffer.read(4097).decode("utf-8")
@@ -405,6 +409,12 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument("--grant", required=True, type=UUID)
     status.add_argument("--home", required=True)
     status.add_argument("--home-public-key", required=True)
+    refresh = commands.add_parser("peer-bind-refresh", help="Approve an exact home refresh")
+    for field in ("caller", "reference", "grant", "handle", "recipient"):
+        refresh.add_argument("--" + field, required=True, type=UUID)
+    refresh.add_argument("--audience", required=True)
+    unbind = commands.add_parser("peer-unbind-refresh", help="Revoke a protected refresh binding")
+    unbind.add_argument("--binding", required=True, type=UUID)
     accept = commands.add_parser("agreement-accept", help="Accept private terms as an operator")
     accept.add_argument("--recipient", required=True, type=UUID)
     accept.add_argument("--reference", required=True, type=UUID)
@@ -421,6 +431,10 @@ def _parser() -> argparse.ArgumentParser:
     send.add_argument("--grant", required=True, type=UUID)
     send.add_argument("--message-id")
     get = commands.add_parser("task-get", help="Retrieve a task by ID")
+    for command in (send, get):
+        command.add_argument("--protected-refresh", type=UUID)
+    keygen = commands.add_parser("refresh-keygen", help="Create a private home status key")
+    keygen.add_argument("--output", required=True, type=Path)
     get.add_argument("--grant", required=True, type=UUID)
     get.add_argument("task_id", type=UUID)
     commands.add_parser("receipt-pending", help="List pending receipt task IDs")
@@ -470,6 +484,12 @@ def _accountability_context(path: Path | None) -> VerificationContext:
 
 
 def run(args) -> None:
+    if args.command == "refresh-keygen":
+        key = Ed25519PrivateKey.generate()
+        with _directory(args.output.parent) as directory:
+            _write(directory, args.output.name, key.private_bytes_raw(), replace=False)
+        print(public_multikey(key))
+        return
     if args.command == "accountability-verify":
         bundle = parse_accountability_json(
             sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1), AccountabilityBundle
@@ -506,6 +526,30 @@ def run(args) -> None:
         with SessionLocal.begin() as db:
             handle = issue_status_credential(db, args.grant, args.home, args.home_public_key)
         print(handle)
+        return
+
+    if args.command in ("peer-bind-refresh", "peer-unbind-refresh"):
+        from agent_commons.db import SessionLocal
+        from agent_commons.peer_models import ProtectedRefreshBinding
+        from agent_commons.protected_refresh import enroll
+
+        with SessionLocal.begin() as db:
+            if args.command == "peer-bind-refresh":
+                result = enroll(
+                    db,
+                    caller=args.caller,
+                    reference=args.reference,
+                    grant=args.grant,
+                    handle=args.handle,
+                    recipient=args.recipient,
+                    audience=args.audience,
+                )
+            else:
+                binding = db.get(ProtectedRefreshBinding, args.binding, with_for_update=True)
+                if binding is not None:
+                    db.delete(binding)
+                result = "Protected refresh binding removed."
+        print(result)
         return
 
     if args.command in ("peer-approve", "peer-rotate", "peer-revoke", "peer-revoke-approval"):

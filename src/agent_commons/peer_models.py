@@ -97,3 +97,29 @@ class GrantStatusCredential(Base):
     expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
     invalidated: Mapped[bool]
     nonces: Mapped[dict[str, int]] = mapped_column(JSONB)
+
+
+class ProtectedRefreshBinding(Base):
+    __tablename__ = "protected_refresh_bindings"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    caller_id: Mapped[UUID] = mapped_column(sa.ForeignKey("agents.id", ondelete="CASCADE"))
+    reference_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("remote_agent_references.id", ondelete="CASCADE")
+    )
+    grant_id: Mapped[UUID] = mapped_column(unique=True)
+    handle: Mapped[UUID] = mapped_column(unique=True)
+    recipient: Mapped[UUID]
+    caller_root: Mapped[str] = mapped_column(sa.String(71))
+    caller_location_digest: Mapped[str] = mapped_column(sa.String(64))
+    home: Mapped[str] = mapped_column(sa.String(500))
+    audience: Mapped[str] = mapped_column(sa.String(500))
+    location_digest: Mapped[str] = mapped_column(sa.String(64))
+
+
+class ProtectedRefreshSlot(Base):
+    __tablename__ = "protected_refresh_slots"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    owner: Mapped[UUID | None]
+    expires_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))

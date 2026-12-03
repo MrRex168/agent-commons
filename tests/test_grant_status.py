@@ -70,19 +70,41 @@ def status_peer(enrollment, monkeypatch):
         )
 
 
-def headers(peer, *, handle=None, home=HOME, audience=AUDIENCE, key=None, stamp=None):
+def headers(
+    peer,
+    *,
+    handle=None,
+    home=HOME,
+    audience=AUDIENCE,
+    key=None,
+    stamp=None,
+    association=None,
+):
     stamp = int(datetime.now(UTC).timestamp()) if stamp is None else stamp
     nonce = uuid4()
     handle = handle or peer.handle
     signature = _signature(
-        key or peer.key, grant_status.signing_payload(handle, home, audience, stamp, nonce)
+        key or peer.key,
+        grant_status.signing_payload(handle, home, audience, stamp, nonce, association),
     )
-    return {
+    result = {
         "Authorization": f"GrantStatus {handle}",
         "Grant-Status-Time": str(stamp),
         "Grant-Status-Nonce": str(nonce),
         "Grant-Status-Proof": signature,
     }
+
+    if association is not None:
+        result.update(
+            {
+                "Grant-Status-Grant": str(association.grant_id),
+                "Grant-Status-Recipient": str(association.recipient),
+                "Grant-Status-Caller": association.caller_root,
+                "Grant-Status-Location": association.location_digest,
+                "Grant-Status-Caller-Location": association.caller_location_digest,
+            }
+        )
+    return result
 
 
 def test_status_is_empty_and_cannot_authorize_tasks(status_peer):
@@ -253,3 +275,48 @@ def test_observed_location_change_cannot_reactivate_via_older_card(status_peer):
         grant_status.issue_status_credential(
             db, UUID(peer.grant["grant_id"]), HOME, peer.public_key
         )
+
+
+@pytest.mark.parametrize("wrong", ["grant_id", "recipient", "caller_root", "location_digest", None])
+def test_status_requires_exact_v2_association(status_peer, wrong):
+    http, peer = status_peer
+    with SessionLocal() as db:
+        stored = db.get(GrantStatusCredential, peer.handle)
+        location, caller_location = stored.recipient_location, stored.caller_location
+    expected = grant_status.GrantAssociation(
+        grant_id=UUID(peer.grant["grant_id"]),
+        recipient=UUID(peer.recipient.agent_id),
+        caller_root=peer.grant["caller_root"],
+        location_digest=location,
+        caller_location_digest=caller_location,
+    )
+    if wrong:
+        value = "sha256:" + "0" * 64 if wrong == "caller_root" else uuid4()
+        if wrong == "location_digest":
+            value = "0" * 64
+        expected = expected.model_copy(update={wrong: value})
+    result = http.post(grant_status.PATH, headers=headers(peer, association=expected))
+    assert result.status_code == (403 if wrong else 204)
+
+
+def test_invalidation_rollback_and_concurrent_retry(status_peer):
+    http, peer = status_peer
+    demo.publish(http, peer.node, peer.recipient, 2)
+    grant = UUID(peer.grant["grant_id"])
+    with SessionLocal() as db:
+        assert not grant_status._status(
+            db, peer.handle, grant, int(datetime.now(UTC).timestamp()), uuid4()
+        )
+        assert db.get(GrantStatusCredential, peer.handle).invalidated
+        db.rollback()
+    with SessionLocal() as db:
+        assert not db.get(GrantStatusCredential, peer.handle).invalidated
+
+    def send(_):
+        with TestClient(_status_app(), base_url=AUDIENCE) as worker:
+            return worker.post(grant_status.PATH, headers=headers(peer)).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(send, range(2))) == [403, 403]
+    with SessionLocal() as db:
+        assert db.get(GrantStatusCredential, peer.handle).invalidated

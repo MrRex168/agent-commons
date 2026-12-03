@@ -1,9 +1,10 @@
 # Experimental grant status protocol
 
-This is the receiver portion of C3. It adds no caller-home dispatch path.
-Existing SDKs, discovery quotas and task-dispatch quotas retain their current
-behavior. Do not enable the endpoint on public infrastructure as part of this
-change.
+This document describes the receiver portion of C3. The experimental
+[protected refresh integration](protected-refresh.md) explains caller-home
+deployment. Existing SDKs, discovery quotas and task-dispatch quotas retain
+their current behavior unless an operator and SDK explicitly opt into the
+new path.
 
 ## Issuance and proof
 
@@ -97,14 +98,9 @@ contains task credentials, scopes, agreement terms, or grant metadata.
 
 ## Integration and measurement gate
 
-The follow-up PR provisions home-owned exact destination bindings and
-dedicated signing-key custody. It must reserve shared home quota and a
-fetch slot before egress, send the proof only to the independently verified
-and pinned receiver, demand a fresh positive response, then fetch and
-verify the signed Card and progression. It must reject redirects and
-private DNS answers and preserve hostname and certificate verification.
-No positive status caching, fallback to ordinary refresh after a denial,
-or task-bearer forwarding is allowed.
+See [protected refresh](protected-refresh.md) for home-owned destination
+bindings, dedicated key custody, pinned transport and shared egress limits.
+The receiver protocol remains independent of home-side admission.
 
 Run the unchanged 10-pair and 300-pair workloads against the integrated
 path with the default task quotas, and include uneven arrivals and

@@ -623,13 +623,21 @@ class CommonsClient:
         return grant
 
     def _verified_destination(
-        self, approved: DestinationApproval, *, end: float | None = None
+        self,
+        approved: DestinationApproval,
+        *,
+        end: float | None = None,
+        protected: tuple[UUID, UUID] | None = None,
     ) -> EndpointAuthorization:
         try:
+            path = f"agents/remote/{approved.reference_id}/refresh"
+            if protected is not None:
+                binding_id, grant_id = protected
+                path = f"peers/protected-refresh/{binding_id}/{grant_id}"
             result = self._request(
                 "Peer refresh",
                 "POST",
-                f"agents/remote/{approved.reference_id}/refresh",
+                path,
                 **({"end": end} if end is not None else {}),
             )
             card = result["card_snapshot"]
@@ -821,10 +829,14 @@ class CommonsClient:
             raise CommonsError("Peer credential does not permit this A2A method")
         if grant.expires_at <= datetime.now(UTC):
             raise CommonsError("Peer credential has expired")
-        claim = (
-            self._verified_destination(grant.destination)
-            if end is None
-            else self._verified_destination(grant.destination, end=end)
+        claim = self._verified_destination(
+            grant.destination,
+            **({"end": end} if end is not None else {}),
+            **(
+                {"protected": (grant.protected_refresh_id, grant.grant.grant_id)}
+                if grant.protected_refresh_id is not None
+                else {}
+            ),
         )
         if (
             claim.identity_sequence != grant.identity_sequence
