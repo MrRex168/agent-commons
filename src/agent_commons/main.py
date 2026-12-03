@@ -13,6 +13,7 @@ from agent_commons.grant_status import router as grant_status_router
 from agent_commons.observer import router as observer_router
 from agent_commons.peer_enrollment import router as peer_enrollment_router
 from agent_commons.persistence import router as persistence_router
+from agent_commons.protected_refresh import router as protected_refresh_router
 
 app = FastAPI(
     title=settings.app_name,
@@ -33,6 +34,8 @@ app.include_router(observer_router)
 if settings.a2a_database_grants:
     app.include_router(peer_enrollment_router)
     app.include_router(grant_status_router)
+if settings.experimental_refresh_key_file:
+    app.include_router(protected_refresh_router)
 if settings.a2a_task_peers or settings.a2a_database_grants:
     app.include_router(a2a_tasks_router)
 

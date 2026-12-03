@@ -128,6 +128,7 @@ def _transfer(
     body: bytes | None = None,
     bearer: str | None = None,
     native: bool = False,
+    status_headers: tuple[str, ...] = (),
 ) -> bytes:
     if timeout <= 0:
         raise TransferError("Outbound HTTPS request timed out")
@@ -146,12 +147,13 @@ def _transfer(
         return len(data)
 
     headers = ["Accept: application/json", "Accept-Encoding: identity"]
-    if body is not None:
+    if body is not None and not status_headers:
         headers.append("Content-Type: application/json")
     if native:
         headers.append("A2A-Version: 1.0")
     if bearer is not None:
         headers.append("Authorization: Bearer " + bearer)
+    headers.extend(status_headers)
 
     # CONNECT_TO overrides the socket destination, while libcurl uses the original
     # URL for TLS verification, SNI and HTTP Host. The wildcard matches every
@@ -188,7 +190,7 @@ def _transfer(
                 raise TransferError("Outbound HTTPS request timed out") from None
             raise TransferError("Outbound HTTPS connection failed") from None
         status = curl.getinfo(pycurl.RESPONSE_CODE)
-        if not 200 <= status < 300:
+        if (status_headers and status != 204) or not 200 <= status < 300:
             raise UnexpectedStatus(status)
     return bytes(buffer)
 
@@ -201,6 +203,7 @@ def request(
     bearer: str | None = None,
     valid_until: datetime | None = None,
     native: bool = False,
+    status_headers: tuple[str, ...] = (),
 ) -> bytes:
     if body is not None and len(body) > MAX_REQUEST_BYTES:
         raise TransferError("Outbound request exceeds the size limit")
@@ -211,6 +214,16 @@ def request(
     try:
         end = monotonic() + TOTAL_SECONDS
         url = _url(value)
+        if status_headers and (
+            url.path != "/api/v1/peers/grant-status"
+            or url.query
+            or body != b""
+            or bearer is not None
+            or native
+            or response_limit != 0
+            or any(not header.isascii() or not header.isprintable() for header in status_headers)
+        ):
+            raise TransferError("Invalid outbound status request")
         dns_budget = DNS_SECONDS
         if valid_until is not None:
             dns_budget = min(dns_budget, (valid_until - datetime.now(UTC)).total_seconds())
@@ -232,6 +245,7 @@ def request(
             body=body,
             bearer=bearer,
             **({"native": True} if native else {}),
+            **({"status_headers": status_headers} if status_headers else {}),
         )
     finally:
         SLOTS.release()

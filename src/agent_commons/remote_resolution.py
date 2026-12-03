@@ -96,9 +96,15 @@ def _request_card(url: str) -> bytes:
     return outbound_https.request(url, response_limit=MAX_AGENT_CARD_BYTES)
 
 
-def _fetch_agent_card(url: str) -> A2AAgentCard:
+def _fetch_agent_card(url: str, *, deadline: datetime | None = None) -> A2AAgentCard:
     try:
-        raw = _request_card(url)
+        raw = (
+            _request_card(url)
+            if deadline is None
+            else outbound_https.request(
+                url, response_limit=MAX_AGENT_CARD_BYTES, valid_until=deadline
+            )
+        )
     except outbound_https.ResponseTooLarge:
         raise HTTPException(
             status_code=413, detail="Remote Agent Card exceeds the maximum allowed size"
