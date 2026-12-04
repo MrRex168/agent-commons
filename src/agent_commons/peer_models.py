@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from agent_commons.db import Base
@@ -115,6 +115,20 @@ class ProtectedRefreshBinding(Base):
     home: Mapped[str] = mapped_column(sa.String(500))
     audience: Mapped[str] = mapped_column(sa.String(500))
     location_digest: Mapped[str] = mapped_column(sa.String(64))
+
+
+class ProtectedRefreshCounter(Base):
+    __tablename__ = "protected_refresh_counters"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "cardinality(timestamps) <= 132", name="ck_protected_refresh_counter_bound"
+        ),
+    )
+
+    binding_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("protected_refresh_bindings.id", ondelete="CASCADE"), primary_key=True
+    )
+    timestamps: Mapped[list[datetime]] = mapped_column(ARRAY(sa.DateTime(timezone=True)))
 
 
 class ProtectedRefreshSlot(Base):

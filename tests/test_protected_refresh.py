@@ -1,27 +1,33 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Barrier, Event
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from test_grant_status import status_peer as status_peer
 from test_lineage_v2 import _keypair
 from test_peer_grants import AUDIENCE
 from test_peer_grants import enrollment as enrollment
 from test_remote_agent_resolution import _card, _proof, _root_lineage
 
-from agent_commons import grant_status, outbound_https, protected_refresh
+from agent_commons import cli, grant_status, outbound_https, protected_refresh
 from agent_commons.client import CommonsClient, EndpointVerificationError
 from agent_commons.config import settings
 from agent_commons.db import SessionLocal
+from agent_commons.models import Agent
 from agent_commons.outbound_a2a import BoundGrant, DestinationApproval
-from agent_commons.peer_models import ProtectedRefreshSlot
-from agent_commons.preview_limits import PreviewQuota
+from agent_commons.peer_models import (
+    ProtectedRefreshBinding,
+    ProtectedRefreshCounter,
+    ProtectedRefreshSlot,
+)
+from agent_commons.preview_limits import PreviewQuota, shard
+from agent_commons.remote_models import RemoteAgentReference
 from agent_commons.remote_resolution import _store_reference
 
 RECEIVER = "https://peer.example"
@@ -33,6 +39,7 @@ CARD = RECEIVER + "/api/v1/agents/nova/agent-card"
 def protected(status_peer, tmp_path, monkeypatch):
     _, peer = status_peer
     key, public = _keypair()
+    peer.destination_key = key
     lineage = _root_lineage(public)
     proof = _proof(key, lineage, card_url=CARD, endpoint=ENDPOINT)
     card = _card(lineage, proof, endpoint=ENDPOINT)
@@ -190,4 +197,205 @@ def test_simultaneous_worker_cannot_exceed_shared_slots(protected, monkeypatch):
             finish.set()
         assert pending.result(timeout=5).status_code == 503
     with SessionLocal() as db:
+        assert db.get(ProtectedRefreshSlot, 0).owner is None
+
+
+def _clone_binding(db, base_id, new_id, *, caller=None, audience=None):
+    base = db.get(ProtectedRefreshBinding, base_id)
+    clone = ProtectedRefreshBinding(
+        id=new_id,
+        caller_id=caller or base.caller_id,
+        reference_id=base.reference_id,
+        grant_id=uuid4(),
+        handle=uuid4(),
+        recipient=base.recipient,
+        caller_root=base.caller_root,
+        caller_location_digest=base.caller_location_digest,
+        home=base.home,
+        audience=audience or base.audience,
+        location_digest=base.location_digest,
+    )
+    db.add(clone)
+    return clone
+
+
+def _reserve_binding(binding):
+    with SessionLocal.begin() as db:
+        record = db.get(ProtectedRefreshBinding, binding)
+        protected_refresh._reserve(db, record, uuid4())
+
+
+def test_former_binding_shard_collision_has_independent_windows(protected):
+    _, _, _, binding, *_ = protected
+    colliding = next(
+        identifier
+        for value in range(10_000)
+        if (identifier := UUID(int=value)) != binding
+        and shard(str(identifier)) == shard(str(binding))
+    )
+    limit = settings.experimental_refresh_caller_per_minute
+    with SessionLocal.begin() as db:
+        _clone_binding(db, binding, colliding)
+        old = db.scalar(select(func.clock_timestamp())) - timedelta(seconds=10)
+        db.add(ProtectedRefreshCounter(binding_id=binding, timestamps=[old] * limit))
+
+    with pytest.raises(HTTPException) as denied:
+        _reserve_binding(binding)
+    assert denied.value.status_code == 429
+
+    _reserve_binding(colliding)
+    with SessionLocal() as db:
+        assert len(db.get(ProtectedRefreshCounter, binding).timestamps) == limit
+        assert len(db.get(ProtectedRefreshCounter, colliding).timestamps) == 1
+
+
+@pytest.mark.parametrize("seconds", [1, 60])
+def test_full_exact_window_rejects_before_egress_then_ages_out(protected, monkeypatch, seconds):
+    http, peer, _, binding, grant, *_ = protected
+    limit = (
+        settings.experimental_refresh_caller_per_second
+        if seconds == 1
+        else settings.experimental_refresh_caller_per_minute
+    )
+    monkeypatch.setattr(
+        outbound_https, "request", lambda *a, **kw: pytest.fail("unexpected egress")
+    )
+    with SessionLocal.begin() as db:
+        now = db.scalar(select(func.clock_timestamp()))
+        stamp = now + timedelta(seconds=2) if seconds == 1 else now - timedelta(seconds=10)
+        db.add(ProtectedRefreshCounter(binding_id=binding, timestamps=[stamp] * limit))
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    response = http.post(f"/api/v1/peers/protected-refresh/{binding}/{grant}", headers=auth)
+    assert response.status_code == 429
+    with SessionLocal.begin() as db:
+        assert db.scalars(select(PreviewQuota)).all() == []
+        counter = db.get(ProtectedRefreshCounter, binding)
+        assert len(counter.timestamps) == limit
+        counter.timestamps = [now - timedelta(seconds=61)] * limit
+    _reserve_binding(binding)
+    with SessionLocal() as db:
+        assert len(db.get(ProtectedRefreshCounter, binding).timestamps) == 1
+
+
+@pytest.mark.parametrize("dimension", ["caller", "origin", "home"])
+def test_later_shared_quota_rejection_rolls_back_exact_admission(protected, monkeypatch, dimension):
+    _, _, _, binding, *_ = protected
+    other = uuid4()
+    with SessionLocal.begin() as db:
+        caller = None
+        if dimension != "caller":
+            primary = db.get(ProtectedRefreshBinding, binding)
+            caller = next(
+                value
+                for i in range(1, 10_000)
+                if shard(str(value := UUID(int=i))) != shard(str(primary.caller_id))
+            )
+            db.add(Agent(id=caller, name="other-protected-caller", api_key_hash="a" * 64))
+        origin = None
+        if dimension == "home":
+            origin = next(
+                value
+                for i in range(1, 1_000)
+                if shard(value := f"https://host{i}.example") != shard(RECEIVER)
+            )
+        _clone_binding(db, binding, other, caller=caller, audience=origin)
+    limit_name = "caller" if dimension == "caller" else "home"
+    monkeypatch.setattr(settings, f"experimental_refresh_{limit_name}_per_minute", 1)
+
+    _reserve_binding(binding)
+    with SessionLocal.begin() as db:
+        slot = db.get(ProtectedRefreshSlot, 0)
+        slot.owner, slot.expires_at = None, None
+    with pytest.raises(HTTPException) as denied:
+        _reserve_binding(other)
+    assert denied.value.status_code == 429
+    with SessionLocal() as db:
+        assert db.get(ProtectedRefreshCounter, other) is None
+        assert db.get(ProtectedRefreshSlot, 0).owner is None
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_workers_share_one_exact_admission_at_boundary(protected, monkeypatch, existing):
+    _, _, _, binding, *_ = protected
+    monkeypatch.setattr(settings, "experimental_refresh_caller_per_minute", 2 if existing else 1)
+    if existing:
+        with SessionLocal.begin() as db:
+            old = db.scalar(select(func.clock_timestamp())) - timedelta(seconds=10)
+            db.add(ProtectedRefreshCounter(binding_id=binding, timestamps=[old]))
+    barrier = Barrier(2)
+
+    def attempt():
+        barrier.wait(timeout=5)
+        try:
+            _reserve_binding(binding)
+        except HTTPException as exc:
+            return exc.status_code
+        return 200
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(attempt) for _ in range(2)]
+        assert sorted(job.result(timeout=5) for job in jobs) == [200, 429]
+    with SessionLocal() as db:
+        assert len(db.get(ProtectedRefreshCounter, binding).timestamps) == (2 if existing else 1)
+
+
+def test_unbind_cascades_exact_counter_and_denies_egress(protected, monkeypatch):
+    http, peer, _, binding, grant, *_ = protected
+    _reserve_binding(binding)
+    args = cli._parser().parse_args(["peer-unbind-refresh", "--binding", str(binding)])
+    cli.run(args)
+    monkeypatch.setattr(
+        outbound_https, "request", lambda *a, **kw: pytest.fail("unexpected egress")
+    )
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    assert (
+        http.post(f"/api/v1/peers/protected-refresh/{binding}/{grant}", headers=auth).status_code
+        == 403
+    )
+    with SessionLocal() as db:
+        assert db.get(ProtectedRefreshBinding, binding) is None
+        assert db.get(ProtectedRefreshCounter, binding) is None
+
+
+def test_database_failure_rolls_back_exact_counter_before_egress(protected, monkeypatch):
+    http, peer, _, binding, grant, *_ = protected
+
+    def unavailable(*args, db, **kwargs):
+        assert db.get(ProtectedRefreshCounter, binding) is not None
+        db.execute(text("SELECT 1 / 0"))
+
+    monkeypatch.setattr(protected_refresh, "consume", unavailable)
+    monkeypatch.setattr(
+        outbound_https, "request", lambda *a, **kw: pytest.fail("unexpected egress")
+    )
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    assert (
+        http.post(f"/api/v1/peers/protected-refresh/{binding}/{grant}", headers=auth).status_code
+        == 503
+    )
+    with SessionLocal() as db:
+        assert db.get(ProtectedRefreshCounter, binding) is None
+        assert db.get(ProtectedRefreshSlot, 0).owner is None
+
+
+def test_new_signed_location_fences_the_counted_binding(protected, monkeypatch):
+    http, peer, _, binding, grant, _, reference, public = protected
+    lineage = _root_lineage(public)
+    signed = _proof(peer.destination_key, lineage, card_url=CARD, endpoint=ENDPOINT, counter=2)
+    newer = _card(lineage, signed, endpoint=ENDPOINT)
+    calls = []
+
+    def fetch(url, **kwargs):
+        calls.append(url)
+        return b"" if url.endswith(grant_status.PATH) else newer.model_dump_json().encode()
+
+    monkeypatch.setattr(outbound_https, "request", fetch)
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    path = f"/api/v1/peers/protected-refresh/{binding}/{grant}"
+    assert http.post(path, headers=auth).status_code == 403
+    assert http.post(path, headers=auth).status_code == 403
+    assert calls == [RECEIVER + grant_status.PATH, CARD]
+    with SessionLocal() as db:
+        assert db.get(RemoteAgentReference, reference).location_sequence == 2
+        assert len(db.get(ProtectedRefreshCounter, binding).timestamps) == 1
         assert db.get(ProtectedRefreshSlot, 0).owner is None
