@@ -14,11 +14,13 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 import test_peer_grants
+from sqlalchemy import func, select
 from test_lineage_v2 import _keypair
 from test_remote_agent_resolution import _card, _proof, _root_lineage
 from test_typed_execution import SKILLS, enroll_typed, request, submission
 
 from agent_commons import a2a_native, outbound_https, typed_tasks
+from agent_commons.a2a_task_models import A2ATask
 from agent_commons.capability_evidence import EXTENSION_URI
 from agent_commons.client import (
     CommonsClient,
@@ -125,6 +127,22 @@ def test_native_shared_idempotency_and_cancellation(native_grants):
     ] == {"state": "canceled"}
     data["values"] = [3]
     assert send(http, own, native).json()["error"]["code"] == -32010
+
+
+def test_native_and_legacy_typed_share_retention_bound(native_grants, monkeypatch):
+    http, own, other, _ = native_grants
+    monkeypatch.setattr(typed_tasks, "MAX_RETAINED_TASKS", 1)
+    original = submission()
+    native = native_submit(original)
+    identifier = send(http, own, native).json()["result"]["task"]["id"]
+    replay = send(http, own, original, native=False).json()["result"]
+    assert replay["id"] == identifier
+    assert send(http, other, native_submit()).json()["error"]["code"] == -32011
+    assert (
+        send(http, other, request("GetTask", {"id": identifier})).json()["error"]["code"] == -32001
+    )
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(A2ATask)) == 1
 
 
 def test_native_numeric_and_version_validation(native_grants):
