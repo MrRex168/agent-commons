@@ -6,7 +6,11 @@ Existing discovery, task quotas and stable acceptance thresholds are unchanged.
 
 ## Operator setup
 
-1. Apply migration `0028_protected_refresh` to each participating installation.
+1. Apply migration `0029_exact_refresh_counters` to each participating
+   installation. Before upgrading an existing protected home, stop all
+   protected-refresh workers and wait at least 60 seconds after the last
+   admission. The migration rejects active old binding windows. Avoid
+   running old and new home workers against the same database.
    Both sites need valid HTTPS and synchronized clocks. Configure the canonical
    HTTPS API audience. Establish public-address-only egress and keep TLS
    verification in place. On the home, enable database grants and preview
@@ -90,9 +94,14 @@ Status success and the resulting Card are never reused across SDK dispatches.
 All variables use the `AGENT_COMMONS_` prefix. The caller limits apply
 independently to the binding and caller. The shared limits apply independently
 to the receiver origin and home instance. PostgreSQL enforces all dimensions
-and reserves a slot in one transaction. Hashed shards bound quota table
-growth and can give unrelated peers a shared limit. Requests with no slot or
-budget receive 429. Once egress is admitted, failures consume the reservation's
+and reserves a slot in one transaction. Each enrolled binding has at most
+one exact counter row. Its primary key references the enrollment with
+cascade deletion. A single bounded array supplies both rolling windows.
+PostgreSQL enforces a maximum of 132 timestamps per enrollment. Requests
+prune earlier timestamps, and inactivity cannot grow storage. Caller and
+receiver-origin limits still use bounded hash shards, so unrelated callers
+or origins can share those budgets. The home-wide limit remains a single
+bucket. Requests with no slot or budget receive 429. Once egress is admitted, failures consume the reservation's
 quota. Unavailable storage or verification fails closed.
 
 A home slot is a 25-second database-time lease with an unpredictable owner ID.
@@ -116,6 +125,11 @@ Disable the feature at the home by clearing the key-file setting and
 restarting workers. Protected SDK requests then fail closed. To return a
 client to ordinary refresh, explicitly remove its protected binding
 configuration. Disable receiver status separately if unused. After backup,
-downgrade to `0027_grant_status` to remove home bindings and slots only.
-This preserves receiver grant credentials, task history and agreement state.
+stop all protected-refresh home workers and wait at least 60 seconds
+after the last admission before downgrading. Downgrade to
+`0028_protected_refresh` to remove exact counter state and restore the
+previous home code. The downgrade rejects active exact binding windows.
+A further downgrade to `0027_grant_status` removes the home bindings and
+slots. Both steps preserve receiver grant credentials, task history and
+agreement state.
 For the receiver migration rollback, see [grant status](grant-status.md).

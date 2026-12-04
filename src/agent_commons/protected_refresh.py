@@ -17,7 +17,7 @@ from agent_commons.db import SessionLocal
 from agent_commons.models import Agent
 from agent_commons.peer_models import ProtectedRefreshBinding, ProtectedRefreshSlot
 from agent_commons.peer_protocol import https_audience
-from agent_commons.preview_limits import consume, quota_exceeded, shard
+from agent_commons.preview_limits import consume, consume_refresh_binding, quota_exceeded, shard
 from agent_commons.remote_models import RemoteAgentReference
 from agent_commons.remote_resolution import _fetch_agent_card, _profile, _store_reference
 
@@ -112,9 +112,14 @@ def _context(db: Session, caller: UUID, binding: UUID, grant: UUID):
 
 
 def _reserve(db: Session, binding: ProtectedRefreshBinding, owner: UUID):
-    # Bound the bucket key space independently of the number of enrollments and grants.
+    consume_refresh_binding(
+        db,
+        binding.id,
+        minute=settings.experimental_refresh_caller_per_minute,
+        second=settings.experimental_refresh_caller_per_second,
+    )
+    # Keep the existing bounded key space for shared budgets.
     for key in (
-        f"binding:{shard(str(binding.id))}",
         f"caller:{shard(str(binding.caller_id))}",
         f"origin:{shard(binding.audience)}",
         "home",

@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from agent_commons.db import Base, SessionLocal
-from agent_commons.peer_models import PeerGrant
+from agent_commons.peer_models import PeerGrant, ProtectedRefreshCounter
 
 
 class PreviewQuota(Base):
@@ -41,11 +41,37 @@ def _consume(db: Session, bucket: str, limit: int, seconds: float) -> None:
         )
         row = db.get(PreviewQuota, bucket, with_for_update=True)
     now = db.scalar(select(func.clock_timestamp()))
+    row.timestamps = [*_window(row.timestamps, now, limit, seconds), now]
+    db.flush()
+
+
+def _window(timestamps: list[datetime], now: datetime, limit: int, seconds: float):
     cutoff = now - timedelta(seconds=seconds)
-    recent = [stamp for stamp in row.timestamps if stamp > cutoff]
+    recent = [stamp for stamp in timestamps if stamp > cutoff]
     if len(recent) >= limit:
         raise quota_exceeded((min(recent) - cutoff).total_seconds())
-    row.timestamps = [*recent, now]
+    return recent
+
+
+def consume_refresh_binding(db: Session, binding_id: UUID, *, minute: int, second: int) -> None:
+    """Charge both exact-binding windows in the caller's admission transaction."""
+    _timeouts(db)
+    counter = db.get(
+        ProtectedRefreshCounter, binding_id, with_for_update=True, populate_existing=True
+    )
+    if counter is None:
+        db.execute(
+            insert(ProtectedRefreshCounter)
+            .values(binding_id=binding_id, timestamps=[])
+            .on_conflict_do_nothing()
+        )
+        counter = db.get(
+            ProtectedRefreshCounter, binding_id, with_for_update=True, populate_existing=True
+        )
+    now = db.scalar(select(func.clock_timestamp()))
+    recent = _window(counter.timestamps, now, minute, 60)
+    _window(recent, now, second, 1)
+    counter.timestamps = [*recent, now]
     db.flush()
 
 
