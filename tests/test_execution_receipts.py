@@ -199,11 +199,20 @@ def test_owner_signs_and_peer_verifies_receipt(scoped, executing, native):
         assert json.loads(cli.stdout)["context_matches"]
 
 
-@pytest.mark.parametrize("event", ["revoke", "expire", "cancel", "db_failure"])
-def test_signing_cannot_publish_after_fence(scoped, executing, monkeypatch, event):
+@pytest.mark.parametrize(
+    "event,native",
+    [
+        ("revoke", False),
+        ("revoke", True),
+        ("expire", False),
+        ("cancel", False),
+        ("db_failure", False),
+    ],
+)
+def test_signing_cannot_publish_after_fence(scoped, executing, monkeypatch, event, native):
     http, grant, approval, *_ = scoped
     home, headers, sdk, key, _ = executing
-    _, task, claim = stage(scoped)
+    _, task, claim = stage(scoped, native=native)
     (candidate,) = sdk.pending_execution_receipts()
     started = Event()
     proceed = Event()
