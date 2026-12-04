@@ -159,10 +159,11 @@ def test_exact_authority_and_cross_version_replay(scoped, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("when", ["queued", "claimed", "running", "after_poll"])
-def test_revoked_task_cannot_publish(scoped, when):
+def test_revoked_task_cannot_publish(scoped, when, native):
     _, grant, approval, *_ = scoped
-    task_id = UUID(reserve(scoped)["id"])
+    task_id = UUID(reserve(scoped, native=native)["id"])
     claim = None
     if when != "queued":
         claim = typed_tasks.claim()
