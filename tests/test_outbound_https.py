@@ -78,6 +78,43 @@ def tls_peer(tmp_path):
             self.end_headers()
             self.wfile.write(b"test response")
 
+        def do_POST(self):
+            observed.append((self.path, self.headers.get("Authorization"), self.headers["Host"]))
+            scenario = self.headers["X-Fixture-Response"]
+            if scenario == "close":
+                self.close_connection = True
+                return
+            if scenario == "chunked-204":
+                self.send_response(204)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"4\r\nbody\r\n0\r\n\r\n")
+                return
+            if scenario == "oversized-unframed":
+                self.send_response(429)
+                self.end_headers()
+                self.wfile.write(b"x" * (https.MAX_STATUS_ERROR_BYTES + 1))
+                return
+            case = {
+                "empty": (204, b""),
+                "unexpected-success": (200, b""),
+                "nonempty-204": (204, b"body"),
+                "denied": (403, b'{"detail":"private fixture detail"}'),
+                "limited": (429, b'{"detail":"private fixture detail"}'),
+                "unavailable": (503, b'{"detail":"private fixture detail"}'),
+                "redirect": (307, b"redirect"),
+                "oversized": (429, b"x" * (https.MAX_STATUS_ERROR_BYTES + 1)),
+            }
+            status, body = case[scenario]
+            self.send_response(status)
+            if status != 204 or body:
+                self.send_header("Content-Length", str(len(body)))
+            if status == 307:
+                self.send_header("Location", "/unexpected")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
         def log_message(self, *args):
             pass
 
@@ -191,3 +228,50 @@ def test_real_transfer_has_absolute_deadline(tls_peer):
             response_limit=50,
             ca_file=cert,
         )
+
+
+def status_https(tls_peer, scenario):
+    port, cert, _, _ = tls_peer
+    return https._transfer(
+        httpx.URL(f"https://127.0.0.1:{port}/api/v1/peers/grant-status"),
+        "127.0.0.1",
+        timeout=2,
+        response_limit=0,
+        ca_file=cert,
+        body=b"",
+        status_headers=("Authorization: GrantStatus fixture", f"X-Fixture-Response: {scenario}"),
+    )
+
+
+def test_real_status_requires_empty_204(tls_peer):
+    assert status_https(tls_peer, "empty") == b""
+    for scenario in ("nonempty-204", "chunked-204"):
+        with pytest.raises(https.TransferError, match="response must be empty"):
+            status_https(tls_peer, scenario)
+
+
+@pytest.mark.parametrize(
+    "scenario,code",
+    [
+        ("denied", 403),
+        ("limited", 429),
+        ("unavailable", 503),
+        ("redirect", 307),
+        ("unexpected-success", 200),
+    ],
+)
+def test_real_status_error_fidelity(tls_peer, scenario, code):
+    with pytest.raises(https.UnexpectedStatus) as exc:
+        status_https(tls_peer, scenario)
+    assert exc.value.status == code
+    assert "private" not in str(exc.value)
+    assert [observed[0] for observed in tls_peer[2]] == ["/api/v1/peers/grant-status"]
+
+
+def test_real_status_bounds_error_body_and_preserves_transport_failure(tls_peer):
+    for scenario in ("oversized", "oversized-unframed"):
+        with pytest.raises(https.ResponseTooLarge):
+            status_https(tls_peer, scenario)
+    with pytest.raises(https.TransferError, match="connection failed") as exc:
+        status_https(tls_peer, "close")
+    assert type(exc.value) is https.TransferError

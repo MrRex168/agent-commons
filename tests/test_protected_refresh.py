@@ -378,6 +378,22 @@ def test_database_failure_rolls_back_exact_counter_before_egress(protected, monk
         assert db.get(ProtectedRefreshSlot, 0).owner is None
 
 
+@pytest.mark.parametrize("status", [403, 429, 503])
+def test_status_denial_preserves_code_without_card_fetch(protected, monkeypatch, status):
+    http, peer, _, binding, grant, *_ = protected
+
+    def deny(url, **kwargs):
+        assert url == RECEIVER + grant_status.PATH
+        raise outbound_https.UnexpectedStatus(status)
+
+    monkeypatch.setattr(outbound_https, "request", deny)
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    response = http.post(f"/api/v1/peers/protected-refresh/{binding}/{grant}", headers=auth)
+    assert response.status_code == status
+    if status == 429:
+        assert response.headers["Retry-After"] == "1"
+
+
 def test_new_signed_location_fences_the_counted_binding(protected, monkeypatch):
     http, peer, _, binding, grant, _, reference, public = protected
     lineage = _root_lineage(public)
