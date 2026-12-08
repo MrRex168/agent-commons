@@ -47,3 +47,21 @@ staging and security acceptance remain outstanding.
 
 See [C5](native-capacity-c5.md) for the accounting check and
 [protected refresh](protected-refresh.md) for its authorization contract.
+
+## Coalesced protected caller lookup
+
+Protected homes already verify the authenticated account's local signed Card
+and stored caller root, bind that root into the receiver's signed status
+request, and recheck it before returning the freshly verified destination.
+The protected response now carries the root from that last home check. The
+typed SDK compares it to its enrolled grant before any native Card or
+credential-bearing request. A mismatched root fails closed. An older
+protected home without the response field uses the fresh account identity
+lookup. Ordinary typed dispatch continues using that lookup before refresh.
+
+This removes one authenticated home round trip from a current protected
+typed dispatch. It keeps per-dispatch status, signed Card verification,
+monotonic location checks, native Card verification, receiver task
+authorization and history. It adds no cache, retries, scheduling change,
+or quota change. In the comparison the coalesced path completed 296/300
+on both 450 ms schedules. The capacity gate remains open.
