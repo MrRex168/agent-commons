@@ -16,7 +16,7 @@ from test_peer_grants import enrollment as enrollment
 from test_remote_agent_resolution import _card, _proof, _root_lineage
 
 from agent_commons import cli, grant_status, outbound_https, protected_refresh
-from agent_commons.client import CommonsClient, EndpointVerificationError
+from agent_commons.client import CommonsClient, CommonsError, EndpointVerificationError
 from agent_commons.config import settings
 from agent_commons.db import SessionLocal
 from agent_commons.models import Agent
@@ -90,6 +90,7 @@ def test_home_checks_live_status_then_fresh_card(protected, monkeypatch):
     response = http.post(f"/api/v1/peers/protected-refresh/{binding}/{grant}", headers=auth)
     assert response.status_code == 200
     assert UUID(response.json()["id"]) == reference
+    assert response.json()["caller_root"] == peer.recipient.root
     assert events == [RECEIVER + grant_status.PATH, CARD]
     with SessionLocal() as db:
         assert db.get(ProtectedRefreshSlot, 0).owner is None
@@ -378,6 +379,22 @@ def test_database_failure_rolls_back_exact_counter_before_egress(protected, monk
         assert db.get(ProtectedRefreshSlot, 0).owner is None
 
 
+@pytest.mark.parametrize("status", [403, 429, 503])
+def test_status_denial_preserves_code_without_card_fetch(protected, monkeypatch, status):
+    http, peer, _, binding, grant, *_ = protected
+
+    def deny(url, **kwargs):
+        assert url == RECEIVER + grant_status.PATH
+        raise outbound_https.UnexpectedStatus(status)
+
+    monkeypatch.setattr(outbound_https, "request", deny)
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    response = http.post(f"/api/v1/peers/protected-refresh/{binding}/{grant}", headers=auth)
+    assert response.status_code == status
+    if status == 429:
+        assert response.headers["Retry-After"] == "1"
+
+
 def test_new_signed_location_fences_the_counted_binding(protected, monkeypatch):
     http, peer, _, binding, grant, _, reference, public = protected
     lineage = _root_lineage(public)
@@ -399,3 +416,98 @@ def test_new_signed_location_fences_the_counted_binding(protected, monkeypatch):
         assert db.get(RemoteAgentReference, reference).location_sequence == 2
         assert len(db.get(ProtectedRefreshCounter, binding).timestamps) == 1
         assert db.get(ProtectedRefreshSlot, 0).owner is None
+
+
+@pytest.mark.parametrize("case", ["current", "older_home", "wrong_root", "denied", "limited"])
+def test_typed_protected_root_check_precedes_native_bearer(protected, monkeypatch, case):
+    _, peer, card, binding, grant_id, recipient, reference, controller = protected
+    root = peer.recipient.root
+    destination_root = card.capabilities.extensions[0].params["rootFingerprint"]
+    deadline = datetime.now(UTC) + timedelta(minutes=5)
+    grant = BoundGrant(
+        destination=DestinationApproval(
+            reference_id=reference,
+            peer_root=destination_root,
+            controller=controller,
+            recipient_agent_id=recipient,
+            endpoint=ENDPOINT,
+            native_card_url=RECEIVER + "/api/v1/agents/nova/agent-card/v1",
+        ),
+        home_origin=AUDIENCE,
+        protected_refresh_id=binding,
+        expires_at=deadline,
+        identity_sequence=0,
+        location_sequence=1,
+        grant={
+            "grant_id": grant_id,
+            "audience": RECEIVER,
+            "caller_root": root,
+            "recipient_agent_id": recipient,
+            "scopes": ["message/send", "tasks/get", "a2a/1.0"],
+            "expires_at": deadline,
+            "token": "a2c_" + "Z" * 43,
+            "version": 2,
+            "skills": ["analysis.summary@1"],
+        },
+    )
+    calls = []
+    refresh = {
+        "identity_verified": True,
+        "lineage_verified": True,
+        "endpoint_authorization_status": "authorized",
+        "id": str(reference),
+        "root_fingerprint": destination_root,
+        "current_controller_public_key": controller,
+        "a2a_url": ENDPOINT,
+        "preferred_transport": "JSONRPC",
+        "card_url": CARD,
+        "identity_sequence": 0,
+        "card_snapshot": card.model_dump(mode="json"),
+        "caller_root": root,
+    }
+    if case == "older_home":
+        del refresh["caller_root"]
+    if case == "wrong_root":
+        refresh["caller_root"] = destination_root
+
+    def transport(request):
+        assert request.headers["authorization"] == "Bearer " + peer.recipient.api_key
+        assert grant.grant.token.get_secret_value().encode() not in request.content
+        if request.url.path.endswith("/me/identity"):
+            calls.append("identity")
+            return httpx.Response(200, json={"fingerprint": root})
+        assert request.url.path.endswith(f"/protected-refresh/{binding}/{grant_id}")
+        calls.append("refresh")
+        if case in ("denied", "limited"):
+            return httpx.Response(403 if case == "denied" else 429)
+        return httpx.Response(200, json=refresh)
+
+    def native_verify(self, approved, authorization, *, end):
+        calls.append("native_card")
+        return authorization
+
+    def outbound(action, url, payload, *, bearer, **kwargs):
+        assert url == ENDPOINT and bearer == grant.grant.token.get_secret_value()
+        calls.append("rpc")
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": {}}
+
+    monkeypatch.setattr(CommonsClient, "_verify_native_destination", native_verify)
+    monkeypatch.setattr("agent_commons.client._outbound_json", outbound)
+    with CommonsClient(
+        AUDIENCE, api_key=peer.recipient.api_key, transport=httpx.MockTransport(transport)
+    ) as sdk:
+        if case in ("current", "older_home"):
+            sdk._typed_rpc(grant, "tasks/get", {"id": str(uuid4())})
+            expected = ["identity"] if case == "older_home" else []
+            assert calls == ["refresh", *expected, "native_card", "rpc"]
+        else:
+            with pytest.raises(CommonsError) as denied:
+                sdk._typed_rpc(grant, "tasks/get", {"id": str(uuid4())})
+            if case == "wrong_root":
+                assert denied.value.reason == "scope_denied"
+            if case == "limited":
+                assert denied.value.status == 429
+                assert denied.value.reason == "rate_limited"
+            if case == "denied":
+                assert denied.value.status == 403
+            assert calls == ["refresh"]

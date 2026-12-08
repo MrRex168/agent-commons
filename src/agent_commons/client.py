@@ -628,6 +628,7 @@ class CommonsClient:
         *,
         end: float | None = None,
         protected: tuple[UUID, UUID] | None = None,
+        caller_root: str | None = None,
     ) -> EndpointAuthorization:
         try:
             path = f"agents/remote/{approved.reference_id}/refresh"
@@ -640,6 +641,14 @@ class CommonsClient:
                 path,
                 **({"end": end} if end is not None else {}),
             )
+            if caller_root is not None:
+                if "caller_root" not in result:
+                    # Compatibility with homes that predate the authenticated field.
+                    self._require_caller_identity(caller_root, end=end)
+                elif result["caller_root"] != caller_root:
+                    raise TypedTaskError(
+                        "scope_denied", "Local account does not own the caller identity"
+                    )
             card = result["card_snapshot"]
             if (
                 not result["identity_verified"]
@@ -821,7 +830,12 @@ class CommonsClient:
             raise CommonsError("A2A server returned an invalid task result") from None
 
     def _dispatch_authorization(
-        self, grant: BoundGrant, method: CollaborationMethod, *, end: float | None = None
+        self,
+        grant: BoundGrant,
+        method: CollaborationMethod,
+        *,
+        end: float | None = None,
+        caller_root: str | None = None,
     ) -> EndpointAuthorization:
         if grant.home_origin != self.origin:
             raise CommonsError("Credential belongs to a different Agent Commons home server")
@@ -832,6 +846,7 @@ class CommonsClient:
         claim = self._verified_destination(
             grant.destination,
             **({"end": end} if end is not None else {}),
+            **({"caller_root": caller_root} if caller_root is not None else {}),
             **(
                 {"protected": (grant.protected_refresh_id, grant.grant.grant_id)}
                 if grant.protected_refresh_id is not None
@@ -1127,6 +1142,20 @@ class CommonsClient:
             grant, method, {"id": str(task.id)}, skill=task.skill, reference=task, end=end
         )
 
+    def _require_caller_identity(self, caller_root: str, *, end: float | None) -> None:
+        try:
+            identity = self._request("Caller identity", "GET", "agents/me/identity", end=end)
+        except TypedTaskError:
+            raise
+        except CommonsError as exc:
+            raise TypedTaskError(
+                "home_unavailable",
+                "Could not verify the caller at its home server",
+                status=exc.status,
+            ) from None
+        if identity.get("fingerprint") != caller_root:
+            raise TypedTaskError("scope_denied", "Local account does not own the caller identity")
+
     def _typed_rpc(
         self,
         grant: BoundGrant,
@@ -1144,24 +1173,24 @@ class CommonsClient:
         if grant.expires_at <= datetime.now(UTC):
             raise TypedTaskError("credential_unavailable", "Peer credential has expired")
         end = min(end, monotonic() + 20) if end is not None else monotonic() + 20
+        protected = grant.protected_refresh_id is not None
+        if not protected:
+            self._require_caller_identity(grant.grant.caller_root, end=end)
         try:
-            identity = self._request("Caller identity", "GET", "agents/me/identity", end=end)
-        except TypedTaskError:
-            raise
-        except CommonsError as exc:
-            raise TypedTaskError(
-                "home_unavailable",
-                "Could not verify the caller at its home server",
-                status=exc.status,
-            ) from None
-        if identity.get("fingerprint") != grant.grant.caller_root:
-            raise TypedTaskError("scope_denied", "Local account does not own the caller identity")
-        try:
-            claim = self._dispatch_authorization(grant, method, end=end)
+            claim = self._dispatch_authorization(
+                grant,
+                method,
+                end=end,
+                **({"caller_root": grant.grant.caller_root} if protected else {}),
+            )
         except EndpointVerificationError as exc:
             if exc.status == 429:
                 raise TypedTaskError(
-                    "rate_limited", "Home resolver quota exceeded", status=429
+                    "rate_limited",
+                    "Protected refresh rate limit exceeded"
+                    if protected
+                    else "Home resolver quota exceeded",
+                    status=429,
                 ) from None
             raise
         expiry = min(grant.expires_at, claim.expiration())

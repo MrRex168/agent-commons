@@ -215,10 +215,12 @@ def refresh(binding: UUID, grant: UUID, caller: Agent = Depends(get_current_agen
         with SessionLocal() as db:
             db.execute(text("SET LOCAL statement_timeout = '2s'"))
             _store_reference(url, card, db, expected_id=reference)
-            _, current = _context(db, caller.id, binding, grant)
+            current_binding, current = _context(db, caller.id, binding, grant)
             if datetime.now(UTC) >= deadline:
                 raise HTTPException(503, "Protected refresh unavailable")
-            return _profile(current)
+            return _profile(current).model_dump(mode="json") | {
+                "caller_root": current_binding.caller_root,
+            }
     except outbound_https.UnexpectedStatus as exc:
         if exc.status == 429:
             raise quota_exceeded(1) from None

@@ -16,6 +16,7 @@ DNS_SECONDS = 3
 CONNECT_MS = 3000
 MAX_REQUEST_BYTES = 16_384
 MAX_HEADER_BYTES = 32_768
+MAX_STATUS_ERROR_BYTES = 4_096
 SLOTS = BoundedSemaphore(8)
 _DNS_SLOTS = BoundedSemaphore(8)
 _DNS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="outbound-dns")
@@ -134,16 +135,34 @@ def _transfer(
         raise TransferError("Outbound HTTPS request timed out")
     buffer = bytearray()
     header_bytes = 0
+    body_bytes = 0
+    status_body_framed = False
+    limit = MAX_STATUS_ERROR_BYTES if status_headers else response_limit
 
     def read_header(data: bytes) -> int:
-        nonlocal header_bytes
+        nonlocal header_bytes, status_body_framed
         header_bytes += len(data)
-        return len(data) if header_bytes <= MAX_HEADER_BYTES else 0
+        if header_bytes > MAX_HEADER_BYTES:
+            return 0
+        if status_headers:
+            if data.startswith(b"HTTP/"):
+                status_body_framed = False
+            else:
+                name, _, value = data.partition(b":")
+                name = name.strip().lower()
+                if name == b"transfer-encoding" or (
+                    name == b"content-length" and value.strip() != b"0"
+                ):
+                    status_body_framed = True
+        return len(data)
 
     def write(data: bytes) -> int:
-        if len(buffer) + len(data) > response_limit:
+        nonlocal body_bytes
+        body_bytes += len(data)
+        if body_bytes > limit:
             return 0
-        buffer.extend(data)
+        if not status_headers:
+            buffer.extend(data)
         return len(data)
 
     headers = ["Accept: application/json", "Accept-Encoding: identity"]
@@ -175,7 +194,7 @@ def _transfer(
         # A per-transfer low-speed cutoff complements the absolute deadline.
         curl.setopt(pycurl.LOW_SPEED_LIMIT, 1)
         curl.setopt(pycurl.LOW_SPEED_TIME, 5)
-        curl.setopt(pycurl.MAXFILESIZE_LARGE, response_limit)
+        curl.setopt(pycurl.MAXFILESIZE_LARGE, limit)
         curl.setopt(pycurl.WRITEFUNCTION, write)
         curl.setopt(pycurl.HEADERFUNCTION, read_header)
         curl.setopt(pycurl.HTTPHEADER, headers)
@@ -190,7 +209,13 @@ def _transfer(
                 raise TransferError("Outbound HTTPS request timed out") from None
             raise TransferError("Outbound HTTPS connection failed") from None
         status = curl.getinfo(pycurl.RESPONSE_CODE)
-        if (status_headers and status != 204) or not 200 <= status < 300:
+        if status_headers:
+            if status != 204:
+                raise UnexpectedStatus(status)
+            # libcurl can discard bytes on a 204 before invoking the body callback.
+            if body_bytes or status_body_framed:
+                raise TransferError("Outbound grant status response must be empty")
+        elif not 200 <= status < 300:
             raise UnexpectedStatus(status)
     return bytes(buffer)
 
