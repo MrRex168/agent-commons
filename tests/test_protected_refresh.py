@@ -340,6 +340,59 @@ def test_workers_share_one_exact_admission_at_boundary(protected, monkeypatch, e
         assert len(db.get(ProtectedRefreshCounter, binding).timestamps) == (2 if existing else 1)
 
 
+def test_warm_shared_buckets_serialize_across_bindings(protected, monkeypatch):
+    _, _, _, binding, *_ = protected
+    other = uuid4()
+    monkeypatch.setattr(settings, "experimental_refresh_slots", 4)
+    with SessionLocal.begin() as db:
+        _clone_binding(db, binding, other)
+        db.add_all(ProtectedRefreshSlot(id=index) for index in range(1, 4))
+
+    _reserve_binding(binding)
+    _reserve_binding(other)
+    monkeypatch.setattr(settings, "experimental_refresh_home_per_minute", 3)
+    barrier = Barrier(2)
+
+    def attempt(identifier):
+        barrier.wait(timeout=5)
+        try:
+            _reserve_binding(identifier)
+        except HTTPException as exc:
+            return exc.status_code
+        return 200
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(attempt, (binding, other))) == [200, 429]
+
+    with SessionLocal() as db:
+        assert len(db.get(PreviewQuota, "protected:home:minute").timestamps) == 3
+        assert sorted(
+            len(db.get(ProtectedRefreshCounter, item).timestamps) for item in (binding, other)
+        ) == [1, 2]
+
+
+def test_warm_shared_lock_timeout_denies_egress_and_rolls_back(protected, monkeypatch):
+    http, peer, _, binding, grant, *_ = protected
+    _reserve_binding(binding)
+    with SessionLocal.begin() as db:
+        slot = db.get(ProtectedRefreshSlot, 0)
+        slot.owner, slot.expires_at = None, None
+
+    monkeypatch.setattr(
+        outbound_https, "request", lambda *a, **kw: pytest.fail("unexpected egress")
+    )
+    auth = {"Authorization": f"Bearer {peer.recipient.api_key}"}
+    with SessionLocal.begin() as blocking:
+        blocking.get(PreviewQuota, "protected:home:minute", with_for_update=True)
+        response = http.post(f"/api/v1/peers/protected-refresh/{binding}/{grant}", headers=auth)
+        assert response.status_code == 503
+
+    with SessionLocal() as db:
+        assert len(db.get(ProtectedRefreshCounter, binding).timestamps) == 1
+        assert len(db.get(PreviewQuota, "protected:home:minute").timestamps) == 1
+        assert db.get(ProtectedRefreshSlot, 0).owner is None
+
+
 def test_unbind_cascades_exact_counter_and_denies_egress(protected, monkeypatch):
     http, peer, _, binding, grant, *_ = protected
     _reserve_binding(binding)
@@ -361,11 +414,11 @@ def test_unbind_cascades_exact_counter_and_denies_egress(protected, monkeypatch)
 def test_database_failure_rolls_back_exact_counter_before_egress(protected, monkeypatch):
     http, peer, _, binding, grant, *_ = protected
 
-    def unavailable(*args, db, **kwargs):
+    def unavailable(db, *args):
         assert db.get(ProtectedRefreshCounter, binding) is not None
         db.execute(text("SELECT 1 / 0"))
 
-    monkeypatch.setattr(protected_refresh, "consume", unavailable)
+    monkeypatch.setattr(protected_refresh, "consume_refresh_shared", unavailable)
     monkeypatch.setattr(
         outbound_https, "request", lambda *a, **kw: pytest.fail("unexpected egress")
     )
