@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -17,7 +18,7 @@ from agent_commons.api_v1 import router as api_router
 from agent_commons.config import settings
 from agent_commons.db import SessionLocal
 from agent_commons.peer_enrollment import approve_peer, revoke_approval
-from agent_commons.peer_models import GrantStatusCredential, PeerGrant
+from agent_commons.peer_models import GrantStatusCounter, GrantStatusCredential, PeerGrant
 from agent_commons.preview_limits import PreviewQuota, shard
 from agent_commons.remote_models import RemoteAgentReference
 from scripts import agent_internet_live as demo
@@ -203,16 +204,20 @@ def test_status_rechecks_live_state(status_peer, change):
     assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 403
 
 
-def test_status_reissue_replaces_handle(status_peer):
+def test_status_reissue_replaces_handle_without_resetting_quota(status_peer):
     http, peer = status_peer
+    grant_id = UUID(peer.grant["grant_id"])
     with SessionLocal.begin() as db:
-        new = grant_status.issue_status_credential(
-            db, UUID(peer.grant["grant_id"]), HOME, peer.public_key
-        )
+        now = db.scalar(select(func.clock_timestamp()))
+        db.add(GrantStatusCounter(grant_id=grant_id, timestamps=[now + timedelta(seconds=10)] * 4))
+        new = grant_status.issue_status_credential(db, grant_id, HOME, peer.public_key)
+
     assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 403
-    assert http.post(grant_status.PATH, headers=headers(peer, handle=new)).status_code == 204
-    with SessionLocal() as db:
+    assert http.post(grant_status.PATH, headers=headers(peer, handle=new)).status_code == 429
+    with SessionLocal.begin() as db:
         assert db.scalars(select(GrantStatusCredential.id)).all() == [new]
+        db.get(GrantStatusCounter, grant_id).timestamps = []
+    assert http.post(grant_status.PATH, headers=headers(peer, handle=new)).status_code == 204
 
 
 def test_concurrent_replay_rejected_across_app_workers(status_peer):
@@ -230,9 +235,11 @@ def test_concurrent_replay_rejected_across_app_workers(status_peer):
 def test_quota_and_storage_error_fail_closed(status_peer, monkeypatch):
     http, peer = status_peer
     with SessionLocal.begin() as db:
-        bucket = f"grant-status-grant:{shard(peer.grant['grant_id'])}"
         db.add(
-            PreviewQuota(bucket=bucket, timestamps=[datetime.now(UTC) + timedelta(minutes=1)] * 4)
+            GrantStatusCounter(
+                grant_id=UUID(peer.grant["grant_id"]),
+                timestamps=[db.scalar(select(func.clock_timestamp())) + timedelta(seconds=10)] * 4,
+            )
         )
     assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 429
 
@@ -243,9 +250,8 @@ def test_quota_and_storage_error_fail_closed(status_peer, monkeypatch):
     assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 503
 
 
-@pytest.mark.parametrize("collides", [False, True])
-def test_distinct_grants_can_contend_in_status_shard(
-    status_peer, enrollment, monkeypatch, collides
+def test_distinct_grants_in_same_former_status_shard_are_isolated(
+    status_peer, enrollment, monkeypatch
 ):
     http, peer = status_peer
     _, _, caller_key, caller_root, _, reference_id = enrollment
@@ -254,7 +260,7 @@ def test_distinct_grants_can_contend_in_status_shard(
         candidate
         for number in range(4096)
         if (candidate := UUID(int=number + 1)) != first
-        and (shard(str(candidate)) == shard(str(first))) == collides
+        and shard(str(candidate)) == shard(str(first))
     )
     recipient = demo.register(http, peer.node, "other-nova")
     demo.publish(http, peer.node, recipient, 1)
@@ -275,23 +281,99 @@ def test_distinct_grants_can_contend_in_status_shard(
 
     with SessionLocal.begin() as db:
         second_handle = grant_status.issue_status_credential(db, second, HOME, peer.public_key)
-    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 204
     with SessionLocal.begin() as db:
         now = db.scalar(select(func.clock_timestamp()))
-        first_bucket = db.get(PreviewQuota, f"grant-status-grant:{shard(str(first))}")
-        # Model a full window from the first grant with deterministic margin.
-        # The second grant has not made a request and shared ingress is below its limit.
-        first_bucket.timestamps = [now + timedelta(seconds=10)] * 4
-
-    result = http.post(grant_status.PATH, headers=headers(peer, handle=second_handle))
-    assert result.status_code == (429 if collides else 204)
-    with SessionLocal.begin() as db:
-        now = db.scalar(select(func.clock_timestamp()))
-        first_bucket = db.get(PreviewQuota, f"grant-status-grant:{shard(str(first))}")
-        first_bucket.timestamps = [now - timedelta(seconds=2)] * 4
+        db.add(GrantStatusCounter(grant_id=first, timestamps=[now + timedelta(seconds=10)] * 4))
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 429
     assert (
         http.post(grant_status.PATH, headers=headers(peer, handle=second_handle)).status_code == 204
     )
+    with SessionLocal() as db:
+        assert len(db.get(GrantStatusCounter, first).timestamps) == 4
+        assert len(db.get(GrantStatusCounter, second).timestamps) == 1
+
+    with SessionLocal.begin() as db:
+        now = db.scalar(select(func.clock_timestamp()))
+        old = [now - timedelta(seconds=2)] * 4
+        db.get(GrantStatusCounter, first).timestamps = old
+
+    for name, limit in (("grant-status", 12), ("grant-status-ingress", 24)):
+        with SessionLocal.begin() as db:
+            now = db.scalar(select(func.clock_timestamp()))
+            db.get(PreviewQuota, name).timestamps = [now + timedelta(seconds=10)] * limit
+        assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 429
+        assert (
+            http.post(grant_status.PATH, headers=headers(peer, handle=second_handle)).status_code
+            == 429
+        )
+        with SessionLocal.begin() as db:
+            assert db.get(GrantStatusCounter, first).timestamps == old
+            assert len(db.get(GrantStatusCounter, second).timestamps) == 1
+            db.get(PreviewQuota, name).timestamps = []
+
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 204
+    with SessionLocal() as db:
+        assert len(db.get(GrantStatusCounter, first).timestamps) == 1
+
+
+@pytest.mark.parametrize("bucket,limit", [("grant-status", 12), ("grant-status-ingress", 24)])
+def test_shared_status_limits_still_apply(status_peer, bucket, limit):
+    http, peer = status_peer
+    grant_id = UUID(peer.grant["grant_id"])
+    with SessionLocal.begin() as db:
+        now = db.scalar(select(func.clock_timestamp()))
+        db.add(PreviewQuota(bucket=bucket, timestamps=[now + timedelta(seconds=10)] * limit))
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 429
+    with SessionLocal.begin() as db:
+        assert db.get(GrantStatusCounter, grant_id) is None
+        db.get(PreviewQuota, bucket).timestamps = []
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 204
+
+
+def test_concurrent_status_requests_share_last_grant_slot(status_peer):
+    _, peer = status_peer
+    grant_id = UUID(peer.grant["grant_id"])
+    with SessionLocal.begin() as db:
+        now = db.scalar(select(func.clock_timestamp()))
+        db.add(GrantStatusCounter(grant_id=grant_id, timestamps=[now + timedelta(seconds=10)] * 3))
+    barrier = Barrier(2)
+
+    def send():
+        with TestClient(_status_app(), base_url=AUDIENCE) as client:
+            barrier.wait(timeout=5)
+            return client.post(grant_status.PATH, headers=headers(peer)).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(send) for _ in range(2)]
+        assert sorted(job.result(timeout=10) for job in jobs) == [204, 429]
+    with SessionLocal() as db:
+        assert len(db.get(GrantStatusCounter, grant_id).timestamps) == 4
+        assert len(db.get(PreviewQuota, "grant-status").timestamps) == 1
+
+
+def test_grant_status_lock_failure_leaves_exact_and_instance_state_intact(status_peer):
+    http, peer = status_peer
+    grant_id = UUID(peer.grant["grant_id"])
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 204
+    with SessionLocal.begin() as blocking:
+        counter = blocking.get(GrantStatusCounter, grant_id, with_for_update=True)
+        previous = counter.timestamps
+        assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 503
+    with SessionLocal() as db:
+        assert db.get(GrantStatusCounter, grant_id).timestamps == previous
+        assert len(db.get(PreviewQuota, "grant-status").timestamps) == 1
+        assert len(db.get(PreviewQuota, "grant-status-ingress").timestamps) == 2
+
+
+def test_delete_grant_cascades_status_counter(status_peer):
+    http, peer = status_peer
+    grant_id = UUID(peer.grant["grant_id"])
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 204
+    with SessionLocal.begin() as db:
+        db.delete(db.get(PeerGrant, grant_id))
+    with SessionLocal() as db:
+        assert db.get(GrantStatusCounter, grant_id) is None
+        assert db.get(GrantStatusCredential, peer.handle) is None
 
 
 def test_committed_revoke_after_positive_status_denies_dispatch(status_peer):

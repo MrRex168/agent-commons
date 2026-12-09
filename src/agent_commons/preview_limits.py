@@ -6,17 +6,33 @@ from math import ceil
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import DateTime, Interval, String, case, func, literal, select, text, update
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Interval,
+    String,
+    case,
+    func,
+    literal,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from agent_commons.db import Base, SessionLocal
-from agent_commons.peer_models import PeerGrant, ProtectedRefreshCounter
+from agent_commons.peer_models import GrantStatusCounter, PeerGrant, ProtectedRefreshCounter
 
 
 class PreviewQuota(Base):
     __tablename__ = "preview_quotas"
+    __table_args__ = (
+        CheckConstraint(
+            "bucket NOT LIKE 'grant-status-grant:%'", name="ck_preview_quotas_no_legacy_status"
+        ),
+    )
 
     bucket: Mapped[str] = mapped_column(String(80), primary_key=True)
     timestamps: Mapped[list[datetime]] = mapped_column(ARRAY(DateTime(timezone=True)))
@@ -122,6 +138,31 @@ def consume_refresh_shared(db: Session, quotas: list[tuple[str, int, int]]) -> N
     now = db.scalar(select(func.clock_timestamp()))
     for row, (_, limit, seconds) in zip(rows, quotas, strict=True):
         row.timestamps = [*_window(row.timestamps, now, limit, seconds), now]
+    db.flush()
+
+
+def consume_grant_status(db: Session, grant_id: UUID) -> None:
+    """Charge one grant's rolling status window in the shared-quota transaction."""
+    _timeouts(db)
+    # Acquire the parent before the counter, matching FK cascade deletion.
+    # The status authorization transaction runs separately after quota commit.
+    parent = db.scalar(
+        select(PeerGrant.id)
+        .where(PeerGrant.id == grant_id)
+        .with_for_update(read=True, key_share=True)
+    )
+    if parent is None:
+        raise HTTPException(403, "Grant status unavailable")
+    counter = db.get(GrantStatusCounter, grant_id, with_for_update=True, populate_existing=True)
+    if counter is None:
+        db.execute(
+            insert(GrantStatusCounter)
+            .values(grant_id=grant_id, timestamps=[])
+            .on_conflict_do_nothing()
+        )
+        counter = db.get(GrantStatusCounter, grant_id, with_for_update=True, populate_existing=True)
+    now = db.scalar(select(func.clock_timestamp()))
+    counter.timestamps = [*_window(counter.timestamps, now, 4, 1), now]
     db.flush()
 
 

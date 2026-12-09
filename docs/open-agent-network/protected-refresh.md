@@ -6,8 +6,10 @@ Existing discovery, task quotas and stable acceptance thresholds are unchanged.
 
 ## Operator setup
 
-1. Apply migration `0029_exact_refresh_counters` to each participating
-   installation. Before upgrading an existing protected home, stop all
+1. Apply migrations through `0030_exact_status_counters` to each participating
+   installation. Follow the [receiver cutover](grant-status.md#coordinated-cutover-for-c10)
+   before enabling status. Before crossing `0029_exact_refresh_counters` on an
+   existing protected home, stop all
    protected-refresh workers and wait at least 60 seconds after the last
    admission. The migration rejects active old binding windows. Avoid
    running old and new home workers against the same database.
