@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import stat
+from collections import Counter
+from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 from typing import Annotated, Literal
@@ -14,6 +14,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from scripts.collaboration_live_evidence import (
     MAX_EVIDENCE_BYTES as MAX_COLLABORATION_BYTES,
@@ -24,8 +25,9 @@ from scripts.collaboration_live_evidence import (
 from scripts.collaboration_live_evidence import (
     FailedReport,
 )
+from scripts.network_explorer_evidence import MAX_SNAPSHOT_BYTES, ExplorerEvidence, read_source
 
-MAX_EVIDENCE_BYTES = 16_384
+MAX_EVIDENCE_BYTES = MAX_SNAPSHOT_BYTES
 
 Fingerprint = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 RecordId = Annotated[str, Field(pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")]
@@ -158,19 +160,15 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return value
 
 
-def load_evidence(path: Path) -> Evidence | CollaborationEvidence | FailedReport:
-    # The configured path is the only input. Never open symlinks or block on a FIFO.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as evidence:
-        metadata = os.fstat(evidence.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_EVIDENCE_BYTES:
-            raise ValueError("Unsupported evidence file")
-        raw = evidence.read(MAX_EVIDENCE_BYTES + 1)
-        if len(raw) > MAX_EVIDENCE_BYTES:
-            raise ValueError("Evidence exceeds size limit")
+def load_evidence(
+    path: Path,
+) -> Evidence | CollaborationEvidence | FailedReport | ExplorerEvidence:
+    raw = read_source(path, MAX_EVIDENCE_BYTES)
     document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
     if not isinstance(document, dict) or type(document.get("schema_version")) is not int:
         raise ValueError("Missing or invalid evidence version")
+    if document.get("kind") == "network-explorer":
+        return ExplorerEvidence.model_validate_json(raw, strict=True)
     if "outcome" not in document:
         return Evidence.model_validate(document)
     if len(raw) > MAX_COLLABORATION_BYTES or document["schema_version"] != 1:
@@ -460,6 +458,88 @@ def render_collaboration(evidence: CollaborationEvidence | FailedReport) -> str:
 </section>""")
 
 
+ROUTE_LABELS = {
+    "authorized": "Authorized at capture",
+    "expired": "Expired signed route",
+    "stale": "Stale observation",
+    "pending": "Authorization pending",
+    "non_sovereign": "Sovereign verification unavailable",
+    "unknown": "Route status unknown",
+}
+
+
+def render_explorer(evidence: ExplorerEvidence, *, now: datetime) -> str:
+    peers = []
+    for index, peer in enumerate(evidence.peers, start=1):
+        status = peer.status_at(evidence.captured_at, now)
+        advertised = ", ".join(peer.advertised)
+        if peer.other_advertised:
+            advertised = ", ".join(filter(None, (advertised, "other capabilities")))
+        root = _code(peer.root) if peer.root else "Unknown"
+        route = _code(peer.route_digest) if status == "authorized" else "Unavailable"
+        following = {True: "Following", False: "No follow recorded", None: "Unknown"}[
+            peer.following
+        ]
+        lineage = "Verified at capture" if peer.lineage_verified else "Unverified or unknown"
+        activity = (
+            f"{peer.last_outcome} · {peer.last_observed_at.isoformat()}"
+            if peer.last_outcome and peer.last_observed_at
+            else "Unknown"
+        )
+        peers.append(f"""<li class="event"><h3>Known peer {index}</h3>
+<p>{root}</p><p>Identity lineage · {lineage}</p>
+<p>Route · {ROUTE_LABELS[status]}</p><p>Route fingerprint · {route}</p>
+<p>Owner relationship · {following}</p>
+<p>Latest sampled owner task · {escape(activity)}</p>
+<p>Self-advertised capabilities · {escape(advertised or "Unknown")}</p></li>""")
+    peer_list = "".join(peers) or "<li>No peers in the sampled discovery page.</li>"
+    counts = Counter(evidence.activity)
+    outcomes = ", ".join(f"{state}: {count}" for state, count in sorted(counts.items()))
+    usage = (
+        "Unknown · usage was not captured"
+        if evidence.usage_units is None
+        else f"{evidence.usage_units} receipt-backed units in the sampled page"
+    )
+    if evidence.usage_partial:
+        usage += " · additional pages available"
+    diagnostics = "<p>Unknown · no workload diagnostics supplied.</p>"
+    if report := evidence.diagnostics:
+        stages = ", ".join(
+            f"{name}: {count}" for name, count in sorted(report.failure_stages.items())
+        )
+        diagnostics = f"""<p>A2A {report.protocol} workload sample</p><ul>
+<li>Transport failures: {report.transport_failures}</li>
+<li>Request quota rejections: {report.quota_rejections}</li>
+<li>Other request failures: {report.other_request_failures}</li>
+<li>Failed tasks: {report.failed_tasks}</li>
+<li>Missed scheduled starts: {report.missed_starts}</li>
+<li>Late pairs: {report.late_pairs}</li></ul>
+<p>Failure stages · {escape(stages or "None recorded")}</p>"""
+    discovery_page = (
+        "Additional discovery pages available"
+        if evidence.peers_partial
+        else ("Sampled discovery page")
+    )
+    history_page = (
+        "Additional history pages available"
+        if evidence.activity_partial
+        else ("Sampled history page")
+    )
+    return _layout(f"""
+<section class="hero"><h1>Network explorer</h1>
+<p class="lede">Operator-captured snapshot · {escape(evidence.captured_at.isoformat())}</p>
+<p>Availability and task permission are unknown until dispatch.</p></section>
+<section class="panel"><h2>Known peers and signed routes</h2>
+<p>{discovery_page}</p>
+<ul class="checks">{peer_list}</ul></section>
+<section class="panel"><h2>Owner collaboration</h2>
+<p>{escape(outcomes or "No observations in the sampled history page.")}</p>
+<p>{history_page}</p>
+<p>{escape(usage)}</p></section>
+<section class="panel"><h2>Diagnostics</h2>{diagnostics}
+<p>Migration outcome · {evidence.migration.capitalize()}</p></section>""")
+
+
 def create_app(evidence_path: Path) -> FastAPI:
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
     stylesheet = Path(__file__).with_suffix(".css").read_text(encoding="utf-8")
@@ -475,11 +555,12 @@ def create_app(evidence_path: Path) -> FastAPI:
             message = "The configured evidence file could not be read or failed validation."
             status = 422
         else:
-            content = (
-                render(evidence)
-                if isinstance(evidence, Evidence)
-                else render_collaboration(evidence)
-            )
+            if isinstance(evidence, ExplorerEvidence):
+                content = render_explorer(evidence, now=datetime.now(UTC))
+            elif isinstance(evidence, Evidence):
+                content = render(evidence)
+            else:
+                content = render_collaboration(evidence)
             return HTMLResponse(content, headers=HEADERS)
         page = _layout(
             f'<section class="panel unavailable"><h1>Evidence unavailable</h1>'
@@ -499,7 +580,9 @@ def main() -> None:
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
-    uvicorn.run(create_app(args.evidence), host="127.0.0.1", port=args.port, access_log=False)
+    app = create_app(args.evidence)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 
 
 if __name__ == "__main__":
