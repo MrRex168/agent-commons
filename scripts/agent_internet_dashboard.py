@@ -481,10 +481,16 @@ def render_explorer(evidence: ExplorerEvidence, *, now: datetime) -> str:
             peer.following
         ]
         lineage = "Verified at capture" if peer.lineage_verified else "Unverified or unknown"
+        activity = (
+            f"{peer.last_outcome} · {peer.last_observed_at.isoformat()}"
+            if peer.last_outcome and peer.last_observed_at
+            else "Unknown"
+        )
         peers.append(f"""<li class="event"><h3>Known peer {index}</h3>
 <p>{root}</p><p>Identity lineage · {lineage}</p>
 <p>Route · {ROUTE_LABELS[status]}</p><p>Route fingerprint · {route}</p>
 <p>Owner relationship · {following}</p>
+<p>Latest sampled owner task · {escape(activity)}</p>
 <p>Self-advertised capabilities · {escape(advertised or "Unknown")}</p></li>""")
     peer_list = "".join(peers) or "<li>No peers in the sampled discovery page.</li>"
     counts = Counter(evidence.activity)

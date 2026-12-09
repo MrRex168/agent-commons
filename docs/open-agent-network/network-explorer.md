@@ -57,7 +57,8 @@ authenticated account. Treat the resulting file as owner-private.
   earlier of capture and the stored resolution time. Availability and
   permission still require existing live dispatch checks.
 - Known capability labels are self-advertised. Other capability identifiers
-  are summarized. Outcomes come from sampled owner history. The snapshot
+  are summarized. Outcomes and the latest observed task per known peer
+  come from the sampled owner history. The snapshot
   keeps no task IDs, payloads, artifact bodies, signed receipt envelopes,
   endpoint URLs, bearer tokens or agreement terms.
 - Pass `--capacity` a sanitized fixed/uneven native or typed probe JSON to

@@ -17,7 +17,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from agent_commons.client import server_origin
 from agent_commons.peer_protocol import Root
-from agent_commons.typed_client_models import CollaborationPage
+from agent_commons.typed_client_models import CollaborationPage, CollaborationRecord
 from scripts.collaboration_live_evidence import Evidence as MigrationEvidence
 from scripts.collaboration_live_evidence import FailedReport
 from scripts.staging.native_capacity_evidence import reconcile
@@ -58,6 +58,8 @@ class Peer(EvidenceModel):
     advertised: list[Capability] = Field(max_length=5)
     other_advertised: bool
     following: bool | None = None
+    last_outcome: Outcome | None = None
+    last_observed_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def validate_route(self):
@@ -142,7 +144,7 @@ def _get(client: httpx.Client, url: str, key: str) -> dict | list:
     return result
 
 
-def _peer(raw: dict, followed: set | None) -> Peer:
+def _peer(raw: dict, followed: set | None, last: CollaborationRecord | None) -> Peer:
     offered = [item["id"] for item in raw["skills"]]
     status = raw["endpoint_authorization_status"]
     route = raw.get("a2a_url")
@@ -163,6 +165,8 @@ def _peer(raw: dict, followed: set | None) -> Peer:
         observed_at=raw["resolved_at"],
         advertised=sorted({SKILLS[item] for item in offered if item in SKILLS}),
         other_advertised=any(item not in SKILLS for item in offered),
+        last_outcome=last.status if last else None,
+        last_observed_at=last.verified_at if last else None,
         following=(
             raw["root_fingerprint"] in followed
             if followed is not None and raw.get("root_fingerprint")
@@ -205,9 +209,15 @@ def capture(
         followed = {
             row["remote_root_fingerprint"] for row in relationships if row["kind"] == "follow"
         }
+    latest = {}
+    for record in sorted(history.records, key=lambda item: item.verified_at):
+        latest[record.peer_root] = record
     return ExplorerEvidence(
         captured_at=datetime.now(UTC),
-        peers=[_peer(row, followed) for row in discovery["agents"]],
+        peers=[
+            _peer(row, followed, latest.get(row.get("root_fingerprint")))
+            for row in discovery["agents"]
+        ],
         peers_partial=bool(discovery["next_cursor"]),
         activity=[record.status for record in history.records],
         activity_partial=history.next_cursor is not None,

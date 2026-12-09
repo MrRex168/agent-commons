@@ -102,6 +102,7 @@ def test_capture_projects_owner_data_without_publishing_private_source_fields(tm
         "Authorized at capture",
         "other capabilities",
         "failed: 1",
+        "Latest sampled owner task · failed",
         "Following",
         "1 receipt-backed units",
         "Migration outcome · Unknown",
