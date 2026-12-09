@@ -17,7 +17,12 @@ from agent_commons.db import SessionLocal
 from agent_commons.models import Agent
 from agent_commons.peer_models import ProtectedRefreshBinding, ProtectedRefreshSlot
 from agent_commons.peer_protocol import https_audience
-from agent_commons.preview_limits import consume, consume_refresh_binding, quota_exceeded, shard
+from agent_commons.preview_limits import (
+    consume_refresh_binding,
+    consume_refresh_shared,
+    quota_exceeded,
+    shard,
+)
 from agent_commons.remote_models import RemoteAgentReference
 from agent_commons.remote_resolution import _fetch_agent_card, _profile, _store_reference
 
@@ -119,6 +124,7 @@ def _reserve(db: Session, binding: ProtectedRefreshBinding, owner: UUID):
         second=settings.experimental_refresh_caller_per_second,
     )
     # Keep the existing bounded key space for shared budgets.
+    quotas = []
     for key in (
         f"caller:{shard(str(binding.caller_id))}",
         f"origin:{shard(binding.audience)}",
@@ -135,8 +141,10 @@ def _reserve(db: Session, binding: ProtectedRefreshBinding, owner: UUID):
             if shared
             else settings.experimental_refresh_caller_per_second
         )
-        consume(f"protected:{key}:minute", minute, 60, db=db)
-        consume(f"protected:{key}:second", second, 1, db=db)
+        quotas.extend(
+            ((f"protected:{key}:minute", minute, 60), (f"protected:{key}:second", second, 1))
+        )
+    consume_refresh_shared(db, quotas)
     now = db.scalar(select(func.clock_timestamp()))
     slot = db.scalar(
         select(ProtectedRefreshSlot)

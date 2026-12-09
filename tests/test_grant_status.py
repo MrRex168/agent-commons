@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from test_lineage_v2 import _keypair, _recover, _set_policy, _signature
 from test_peer_grants import AUDIENCE, SCOPES, TASK, challenge, redeem
@@ -241,6 +241,57 @@ def test_quota_and_storage_error_fail_closed(status_peer, monkeypatch):
 
     monkeypatch.setattr(grant_status, "consume", unavailable)
     assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 503
+
+
+@pytest.mark.parametrize("collides", [False, True])
+def test_distinct_grants_can_contend_in_status_shard(
+    status_peer, enrollment, monkeypatch, collides
+):
+    http, peer = status_peer
+    _, _, caller_key, caller_root, _, reference_id = enrollment
+    first = UUID(peer.grant["grant_id"])
+    second = next(
+        candidate
+        for number in range(4096)
+        if (candidate := UUID(int=number + 1)) != first
+        and (shard(str(candidate)) == shard(str(first))) == collides
+    )
+    recipient = demo.register(http, peer.node, "other-nova")
+    demo.publish(http, peer.node, recipient, 1)
+    with SessionLocal.begin() as db:
+        approval = approve_peer(
+            db,
+            reference_id=reference_id,
+            expected_root=caller_root,
+            recipient=UUID(recipient.agent_id),
+            scopes=SCOPES,
+        )
+
+    pending = challenge(http, approval)
+    with monkeypatch.context() as patch:
+        patch.setattr(peer_enrollment, "uuid4", lambda: second)
+        issued = redeem(http, approval, caller_key, pending)
+    assert issued.json()["grant_id"] == str(second)
+
+    with SessionLocal.begin() as db:
+        second_handle = grant_status.issue_status_credential(db, second, HOME, peer.public_key)
+    assert http.post(grant_status.PATH, headers=headers(peer)).status_code == 204
+    with SessionLocal.begin() as db:
+        now = db.scalar(select(func.clock_timestamp()))
+        first_bucket = db.get(PreviewQuota, f"grant-status-grant:{shard(str(first))}")
+        # Model a full window from the first grant with deterministic margin.
+        # The second grant has not made a request and shared ingress is below its limit.
+        first_bucket.timestamps = [now + timedelta(seconds=10)] * 4
+
+    result = http.post(grant_status.PATH, headers=headers(peer, handle=second_handle))
+    assert result.status_code == (429 if collides else 204)
+    with SessionLocal.begin() as db:
+        now = db.scalar(select(func.clock_timestamp()))
+        first_bucket = db.get(PreviewQuota, f"grant-status-grant:{shard(str(first))}")
+        first_bucket.timestamps = [now - timedelta(seconds=2)] * 4
+    assert (
+        http.post(grant_status.PATH, headers=headers(peer, handle=second_handle)).status_code == 204
+    )
 
 
 def test_committed_revoke_after_positive_status_denies_dispatch(status_peer):

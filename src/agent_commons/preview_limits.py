@@ -6,7 +6,7 @@ from math import ceil
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import DateTime, Interval, String, func, literal, select, text, update
+from sqlalchemy import DateTime, Interval, String, case, func, literal, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -96,6 +96,33 @@ def consume(
                 _consume(session, bucket, limit, seconds)
     except SQLAlchemyError:
         raise HTTPException(503, "Preview admission is unavailable") from None
+
+
+def consume_refresh_shared(db: Session, quotas: list[tuple[str, int, int]]) -> None:
+    """Lock existing home buckets in admission order and batch their updates."""
+    keys = [key for key, _, _ in quotas]
+    present = select(func.count()).select_from(PreviewQuota).where(PreviewQuota.bucket.in_(keys))
+    # Cold buckets must use the ordered insert path. The count and lock query
+    # share a snapshot, so the fallback does not lock only a suffix of the list.
+    rows = db.scalars(
+        select(PreviewQuota)
+        .where(PreviewQuota.bucket.in_(keys), present.scalar_subquery() == len(keys))
+        .order_by(case({key: index for index, key in enumerate(keys)}, value=PreviewQuota.bucket))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    if not rows:
+        for key, limit, seconds in quotas:
+            consume(key, limit, seconds, db=db)
+        return
+    if [row.bucket for row in rows] != keys:
+        raise HTTPException(503, "Preview admission is unavailable")
+    # Sample PostgreSQL after acquiring all locks. Every bucket evaluates its
+    # existing rolling window against the same instant.
+    now = db.scalar(select(func.clock_timestamp()))
+    for row, (_, limit, seconds) in zip(rows, quotas, strict=True):
+        row.timestamps = [*_window(row.timestamps, now, limit, seconds), now]
+    db.flush()
 
 
 def _consume_grant(db: Session, grant_id: UUID, rate: float, burst: int) -> None:
