@@ -3,6 +3,7 @@
 import hashlib
 import os
 import subprocess
+import sys
 from contextlib import ExitStack
 from uuid import uuid4
 
@@ -118,11 +119,96 @@ def get_task(client, node, token, identifier):
 def assert_drained(node):
     with psycopg.connect(_driver_url(node.database)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0029_exact_refresh_counters",
+            "0030_exact_status_counters",
         )
         assert db.execute(
             "SELECT count(*) FROM a2a_tasks WHERE state IN ('submitted', 'working')"
         ).fetchone() == (0,)
+
+
+def rehearse_status_cutover(node, grant_id):
+    def downgrade():
+        subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "0029_exact_refresh_counters"],
+            env=node.environment(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=True,
+        )
+
+    with psycopg.connect(_driver_url(node.database), autocommit=True) as db:
+        exact = "SELECT timestamps FROM grant_status_counters WHERE grant_id = %s"
+        args = (grant_id,)
+        legacy_bucket = "grant-status-grant:0"
+        legacy_insert = "INSERT INTO preview_quotas VALUES (%s, ARRAY[clock_timestamp()])"
+        head = "SELECT version_num FROM alembic_version"
+        # Restored quota state belongs to the same original grant.
+        assert len(db.execute(exact, args).fetchone()[0]) == 1
+        with pytest.raises(psycopg.errors.CheckViolation):
+            db.execute(legacy_insert, (legacy_bucket,))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            db.execute(
+                "UPDATE grant_status_counters SET timestamps = "
+                "array_fill(clock_timestamp(), ARRAY[5]) WHERE grant_id = %s",
+                args,
+            )
+
+        db.execute(
+            "UPDATE grant_status_counters SET timestamps = "
+            "ARRAY[clock_timestamp() + interval '1 minute'] WHERE grant_id = %s",
+            args,
+        )
+        with pytest.raises(subprocess.CalledProcessError):
+            downgrade()
+        assert db.execute(head).fetchone() == ("0030_exact_status_counters",)
+        assert len(db.execute(exact, args).fetchone()[0]) == 1
+
+        db.execute(
+            "UPDATE grant_status_counters SET timestamps = "
+            "ARRAY[clock_timestamp() - interval '2 seconds'] WHERE grant_id = %s",
+            args,
+        )
+        downgrade()
+        assert db.execute(head).fetchone() == ("0029_exact_refresh_counters",)
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            db.execute(exact, args)
+
+        db.execute(legacy_insert, (legacy_bucket,))
+        db.execute(
+            "UPDATE preview_quotas SET timestamps = "
+            "ARRAY[clock_timestamp() + interval '1 minute'] WHERE bucket = %s",
+            (legacy_bucket,),
+        )
+        db.execute(legacy_insert, ("grant-status-ingress",))
+        db.execute(legacy_insert, ("grant-status",))
+        shared = (
+            "SELECT * FROM preview_quotas "
+            "WHERE bucket NOT LIKE 'grant-status-grant:%' ORDER BY bucket"
+        )
+        previous_shared = db.execute(shared).fetchall()
+        with pytest.raises(subprocess.CalledProcessError):
+            node.upgrade()
+        assert db.execute(head).fetchone() == ("0029_exact_refresh_counters",)
+        assert db.execute(
+            "SELECT cardinality(timestamps) FROM preview_quotas WHERE bucket = %s",
+            (legacy_bucket,),
+        ).fetchone() == (1,)
+
+        db.execute(
+            "UPDATE preview_quotas SET timestamps = "
+            "ARRAY[clock_timestamp() - interval '2 seconds'] WHERE bucket = %s",
+            (legacy_bucket,),
+        )
+        node.upgrade()
+        assert db.execute(head).fetchone() == ("0030_exact_status_counters",)
+        assert db.execute(shared).fetchall() == previous_shared
+        assert db.execute(
+            "SELECT count(*) FROM preview_quotas WHERE bucket = %s", (legacy_bucket,)
+        ).fetchone() == (0,)
+        assert db.execute("SELECT 1 FROM peer_grants WHERE id = %s", args).fetchone() == (1,)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            db.execute(legacy_insert, (legacy_bucket,))
 
 
 @pytest.mark.skipif(
@@ -209,6 +295,13 @@ def test_preview_backup_restore(tmp_path):
                 request(http, "GET", node, f"{AGENTS}/me/identity/lineage", token=agent.api_key)
                 for node, agent in ((atlas_node, atlas), (nova_node, nova))
             ]
+            status_grant = peer.grant.grant_id
+            with psycopg.connect(_driver_url(nova_node.database)) as db:
+                status_stamps = db.execute(
+                    "INSERT INTO grant_status_counters (grant_id, timestamps) "
+                    "VALUES (%s, ARRAY[clock_timestamp()]) RETURNING timestamps",
+                    (status_grant,),
+                ).fetchone()
             for name, node in nodes.items():
                 # This fixture is the only writer. Finish the submitted work before shutdown.
                 node.stop()
@@ -218,6 +311,15 @@ def test_preview_backup_restore(tmp_path):
             atlas_recovered, nova_recovered = (
                 Server(nodes[name].listener, restored[name]) for name in labels
             )
+            with psycopg.connect(_driver_url(nova_recovered.database)) as db:
+                assert (
+                    db.execute(
+                        "SELECT timestamps FROM grant_status_counters WHERE grant_id = %s",
+                        (status_grant,),
+                    ).fetchone()
+                    == status_stamps
+                )
+            rehearse_status_cutover(nova_recovered, status_grant)
             for node in (atlas_recovered, nova_recovered):
                 resources.callback(node.stop)
                 node.upgrade()  # HEAD restores must also accept the normal startup check.

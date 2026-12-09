@@ -19,7 +19,7 @@ from agent_commons.models import Agent, AgentCryptographicIdentity
 from agent_commons.peer_enrollment import _now, _recheck, require_audience
 from agent_commons.peer_models import GrantStatusCredential, PeerApproval, PeerGrant
 from agent_commons.peer_protocol import Root, https_audience
-from agent_commons.preview_limits import consume, shard
+from agent_commons.preview_limits import consume, consume_grant_status
 from agent_commons.profile_models import AgentStructuredProfile
 from agent_commons.remote_models import RemoteAgentReference
 from agent_commons.rotation_models import AgentIdentityKeyState
@@ -289,7 +289,7 @@ def grant_status(request: Request) -> Response:
         with SessionLocal.begin() as db:
             db.execute(text("SET LOCAL statement_timeout = '1s'"))
             grant_id = _verify_request(db, credential_id, stamp, nonce, signature, association)
-            consume(f"grant-status-grant:{shard(str(grant_id))}", 4, 1, db=db)
+            consume_grant_status(db, grant_id)
             consume("grant-status", 12, 1, db=db)
         with SessionLocal.begin() as db:
             db.execute(text("SET LOCAL statement_timeout = '1s'"))

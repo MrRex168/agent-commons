@@ -99,6 +99,18 @@ class GrantStatusCredential(Base):
     nonces: Mapped[dict[str, int]] = mapped_column(JSONB)
 
 
+class GrantStatusCounter(Base):
+    __tablename__ = "grant_status_counters"
+    __table_args__ = (
+        sa.CheckConstraint("cardinality(timestamps) <= 4", name="ck_grant_status_counter_bound"),
+    )
+
+    grant_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("peer_grants.id", ondelete="CASCADE"), primary_key=True
+    )
+    timestamps: Mapped[list[datetime]] = mapped_column(ARRAY(sa.DateTime(timezone=True)))
+
+
 class ProtectedRefreshBinding(Base):
     __tablename__ = "protected_refresh_bindings"
 
