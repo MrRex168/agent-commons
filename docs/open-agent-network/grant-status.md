@@ -8,7 +8,7 @@ new path.
 
 ## Issuance and proof
 
-Apply Alembic head `0030_exact_status_counters`. Follow the coordinated
+Apply migrations through `0030_exact_status_counters` or later. Follow the coordinated
 cutover below for an existing receiver. Enable
 `AGENT_COMMONS_EXPERIMENTAL_GRANT_STATUS=true` on a database-grant receiver
 with its canonical HTTPS audience configured. Use a dedicated Ed25519 home

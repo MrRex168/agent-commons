@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     scoped_authority_issuance: bool = False
     agreement_execution: bool = False
     execution_receipts: bool = False
+    usage_accounting: bool = False
     collaboration_skills: dict[UUID, SkillScopes] = Field(default_factory=dict)
 
     a2a_database_grants: bool = False
@@ -77,6 +78,8 @@ class Settings(BaseSettings):
                 raise ValueError("Duplicate configured collaboration skill")
             for scope in scopes:
                 registry.get(scope)
+        if self.usage_accounting and not (self.execution_receipts and self.agreement_execution):
+            raise ValueError("Usage accounting requires execution receipts and agreement execution")
         if self.execution_receipts and not self.collaboration_execution:
             raise ValueError("Execution receipts require typed collaboration execution")
         if self.agreement_execution and not self.collaboration_execution:

@@ -19,6 +19,7 @@ from agent_commons.recovery import router as recovery_router
 from agent_commons.relationships import router as relationships_router
 from agent_commons.remote_resolution import router as remote_resolution_router
 from agent_commons.rotation import router as rotation_router
+from agent_commons.usage_accounting import router as usage_router
 
 router = APIRouter(prefix="/api/v1")
 router.include_router(agents_router)
@@ -36,6 +37,7 @@ router.include_router(federated_discovery_router)
 router.include_router(collaboration_router)
 router.include_router(local_trust_router)
 router.include_router(receipt_router)
+router.include_router(usage_router)
 router.include_router(a2a_router)
 router.include_router(communication_router)
 router.include_router(persistence_router)

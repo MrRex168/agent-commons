@@ -35,6 +35,7 @@ from agent_commons.endpoint_authorization import SignedEndpointAuthorization
 from agent_commons.lineage_protocol import PortableIdentityLineage
 from agent_commons.outbound_a2a import BoundGrant
 from agent_commons.trust_protocol import ReceiptImport, TrustPolicy, TrustTarget
+from agent_commons.usage_evidence import UsageEvidence
 from scripts.agent_collaboration_live import local_command, local_dispatch
 from scripts.agent_internet_live import card_path, publish, register, request, require, resolve, rpc
 from scripts.agent_trust_live import (
@@ -59,6 +60,22 @@ class AgreementServer(TrustServer):
         return environment
 
 
+class UsageServer(AgreementServer):
+    def environment(self) -> dict[str, str]:
+        environment = super().environment()
+        if self.trust_executor:
+            environment["AGENT_COMMONS_USAGE_ACCOUNTING"] = "true"
+        return environment
+
+
+class UsageProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nova_units: Literal[2]
+    orion_verified_units: Literal[2]
+    historical_units_preserved: Literal[True]
+
+
 class AgreementProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -73,6 +90,7 @@ class AgreementProfile(BaseModel):
     unpublished_receipt_rejected: Literal[True]
     completed_receipt_retained: Literal[True]
     historical_replay_preserved: Literal[True]
+    usage: UsageProfile | None = None
 
 
 class AgreementEvidence(BaseModel):
@@ -214,6 +232,7 @@ def verify_as_orion(
     agreement,
     bundle,
     contexts,
+    usage_proofs=(),
 ):
     caller = location(resolve(http, observer, orion, requester, atlas.name))
     provider = location(resolve(http, observer, orion, executor, nova.name))
@@ -232,6 +251,14 @@ def verify_as_orion(
         predecessor=None,
     )
     require(all(ctx.authority == authority for ctx in contexts), "Receipt authority differs")
+    if usage_proofs:
+        lineage = PortableIdentityLineage.model_validate(provider["lineage"])
+        for evidence, expected in zip(usage_proofs, contexts, strict=True):
+            evidence.verify(lineage, expected.model_copy(update={"authority": authority}))
+        require(
+            len({proof.signed.receipt.task_id for proof in usage_proofs}) == len(contexts),
+            "Usage export repeated a task",
+        )
     digests = bundle.manifest.evidence_sha256
     evidence_context = VerificationContext(
         expected_exporter=atlas.root,
@@ -476,6 +503,38 @@ def demonstrate(http, nodes, cert, key, tls) -> AgreementProfile:
         bundle = sdk.export_accountability(
             atlas.key, ExportSelection(proofs=[proof, *receipts], evaluation_targets=[target])
         )
+        usage_proofs = ()
+        usage_rows = []
+        if isinstance(executor, UsageServer):
+            path = "/api/v1/agents/me/usage"
+            usage_rows = request(http, "GET", executor, path, token=nova.api_key)["items"]
+            require(
+                len(usage_rows) == 2
+                and sum(row["units"] for row in usage_rows) == 2
+                and {row["task_id"] for row in usage_rows}
+                == {str(context.task_id) for context in contexts},
+                "Nova's private usage did not match the two completed tasks",
+            )
+            usage_proofs = tuple(
+                UsageEvidence.model_validate(
+                    request(
+                        http,
+                        "GET",
+                        executor,
+                        f"{path}/{context.task_id}/evidence",
+                        token=nova.api_key,
+                    )
+                )
+                for context in contexts
+            )
+            request(
+                http,
+                "GET",
+                executor,
+                f"{path}/{contexts[0].task_id}/evidence",
+                token=orion.api_key,
+                status=401,
+            )
         verify_as_orion(
             http,
             observer,
@@ -489,10 +548,17 @@ def demonstrate(http, nodes, cert, key, tls) -> AgreementProfile:
             agreement,
             bundle,
             contexts,
+            usage_proofs,
         )
         check_revocation(
             http, executor, skills, operator_identity, legacy, nova, executor_sdk, receipts[0]
         )
+        if usage_proofs:
+            require(
+                request(http, "GET", executor, path, token=nova.api_key)["items"] == usage_rows,
+                "Revocation or replay changed historical usage",
+            )
+
     return AgreementProfile(
         protocols=("0.3", "1.0"),
         completed_receipts=2,
@@ -505,16 +571,21 @@ def demonstrate(http, nodes, cert, key, tls) -> AgreementProfile:
         unpublished_receipt_rejected=True,
         completed_receipt_retained=True,
         historical_replay_preserved=True,
+        usage=UsageProfile(nova_units=2, orion_verified_units=2, historical_units_preserved=True)
+        if usage_proofs
+        else None,
     )
 
 
 def main() -> None:
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--usage", action="store_true")
+    args = parser.parse_args()
     commit = tested_commit()
     try:
         profile = run(
             os.environ["AGENT_COMMONS_DEMO_DATABASE_URL"],
-            server_class=AgreementServer,
+            server_class=UsageServer if args.usage else AgreementServer,
             demonstration=demonstrate,
         )
     except Exception:
@@ -526,7 +597,7 @@ def main() -> None:
             environment="disposable-loopback-https",
             status="PASS" if profile else "FAIL",
             profile=profile,
-        ).model_dump_json()
+        ).model_dump_json(exclude={"profile": {"usage"}} if not args.usage else None)
     )
     if profile is None:
         raise SystemExit(1)

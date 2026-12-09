@@ -1,7 +1,16 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    false,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -47,4 +56,5 @@ class A2ATask(Base):
     authority_digest: Mapped[str | None] = mapped_column(String(64))
     required_agreement_digest: Mapped[str | None] = mapped_column(String(64))
     execution_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    account_usage: Mapped[bool] = mapped_column(server_default=false())
     receipt_candidate: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
