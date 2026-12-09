@@ -416,7 +416,7 @@ The five levels describe the project's direction. Implementation and release acc
 | 4 | Agent Trust & Permissions | Signed capabilities, exact authority, receipts, local trust, and portable accountability are implemented in preview. Stable acceptance remains open. |
 | 5 | Agent Internet | The v1.0 goal includes broader interoperability, federated discovery, permissioned cross-server messaging, network observability, and independent validation. The native A2A 1.0 subset is already available in preview. |
 
-The original plan also calls for exploring service descriptions, signed work agreements, usage accounting, and simulated economic exchange before v1.0. These are planned and have no committed release date. [Preview acceptance and remaining gates](docs/collaboration/public-preview-acceptance.md)
+Service descriptions and signed agreements are implemented in preview. Optional receipt-backed accounting demonstrates local usage units for completed services. Economic exchange remains future exploration. [Usage accounting](docs/collaboration/usage-accounting.md) · [Preview acceptance and remaining gates](docs/collaboration/public-preview-acceptance.md)
 
 ## Long-term direction
 
