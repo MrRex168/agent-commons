@@ -3,6 +3,7 @@ import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -135,6 +136,7 @@ def test_functional_schedule_preserves_capacity_schedule():
 @pytest.fixture
 def workload_fixture(monkeypatch):
     saved = {}
+    saved_lock = Lock()
     options = SimpleNamespace(
         resolver_429=False,
         receiver_429=0,
@@ -183,19 +185,21 @@ def workload_fixture(monkeypatch):
                 self.quota_reply_ms.append(40)
                 raise validate.CommonsError("Rejected", 429)
             self.record()
-            if message_id not in saved:
-                saved[message_id] = (
-                    self.index,
-                    SimpleNamespace(id=uuid4(), bytes=len(text), words=len(text.split())),
-                )
-            return saved[message_id][1]
+            with saved_lock:
+                if message_id not in saved:
+                    saved[message_id] = (
+                        self.index,
+                        SimpleNamespace(id=uuid4(), bytes=len(text), words=len(text.split())),
+                    )
+                return saved[message_id][1]
 
         def get_task(self, grant, task_id):
             self.gets += 1
             if self.index == 0 and self.gets <= 3 and options.failed_get_latency is not None:
                 self.call_ms.append(options.failed_get_latency)
                 raise validate.CommonsError("Rejected")
-            owner, task = next(item for item in saved.values() if item[1].id == task_id)
+            with saved_lock:
+                owner, task = next(item for item in saved.values() if item[1].id == task_id)
             if owner != self.index and not options.leak:
                 self.refresh_ms.append(10)
                 raise validate.CommonsError("Task not found")
