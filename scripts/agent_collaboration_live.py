@@ -96,13 +96,16 @@ def local_command(node, skills, module, *args, fixture_env=None):
     return result.stdout.strip()
 
 
-def approve_and_enroll(http, sdk, caller, recipient, node, reference, skill, caller_node, skills):
+def approve_and_enroll(
+    http, sdk, caller, recipient, node, reference, skill, caller_node, skills, *, native_card=None
+):
     caller_ref = resolve(http, node, recipient, caller_node, caller.name)
     require(
         caller_ref["root_fingerprint"] == caller.root
         and caller_ref["endpoint_authorization_status"] == "authorized",
         "Operator could not verify the expected caller",
     )
+    scopes = [*SCOPES, "a2a/1.0"] if native_card else SCOPES
     output = local_command(
         node,
         skills,
@@ -116,10 +119,7 @@ def approve_and_enroll(http, sdk, caller, recipient, node, reference, skill, cal
         recipient.agent_id,
         "--skill",
         skill,
-        "--scope",
-        "message/send",
-        "--scope",
-        "tasks/get",
+        *[part for scope in scopes for part in ("--scope", scope)],
     )
     approval = UUID(output.removeprefix("Enrollment approval: "))
     return sdk.enroll_dispatch_peer(
@@ -130,10 +130,11 @@ def approve_and_enroll(http, sdk, caller, recipient, node, reference, skill, cal
             controller=reference["current_controller_public_key"],
             recipient_agent_id=UUID(recipient.agent_id),
             endpoint=node.url + "/a2a",
+            native_card_url=native_card,
         ),
         approval_id=approval,
         caller_root=caller.root,
-        scopes=SCOPES,
+        scopes=scopes,
         skills=[skill],
     )
 

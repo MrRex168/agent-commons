@@ -13,14 +13,18 @@ from sqlalchemy import (
     Index,
     String,
     UniqueConstraint,
+    and_,
+    case,
     delete,
     func,
+    literal,
     select,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, defer, mapped_column
 
+from agent_commons.a2a_task_models import A2ATask
 from agent_commons.auth import get_current_agent
 from agent_commons.authority import Digest
 from agent_commons.db import Base, get_db
@@ -55,18 +59,36 @@ class UsageRecord(Base):
     signed_receipt: Mapped[dict] = mapped_column(JSONB)
 
 
-def message_accounted(db: Session, owner: UUID, caller: str, message: str) -> bool:
-    return (
-        db.scalar(
-            select(UsageRecord.task_id).where(
-                UsageRecord.owner_id == owner,
-                UsageRecord.caller_root == caller,
-                UsageRecord.message_id == message,
-                UsageRecord.expires_at > func.clock_timestamp(),
-            )
+def lookup_message(
+    db: Session, owner: UUID, caller: str, message: str
+) -> tuple[A2ATask | None, bool]:
+    """Look up the shared task key and, after task expiry, its usage tombstone."""
+    retained = (
+        select(UsageRecord.task_id)
+        .where(
+            UsageRecord.owner_id == owner,
+            UsageRecord.caller_root == caller,
+            UsageRecord.message_id == message,
+            UsageRecord.expires_at > func.clock_timestamp(),
         )
-        is not None
+        .exists()
     )
+    # A single seed row lets an indexed lookup return the tombstone result even
+    # if the task is gone, without a second database round trip on admission.
+    seed = select(literal(1)).subquery()
+    existing, accounted = db.execute(
+        select(A2ATask, case((A2ATask.id.is_(None), retained), else_=False))
+        .select_from(seed)
+        .outerjoin(
+            A2ATask,
+            and_(
+                A2ATask.recipient_agent_id == owner,
+                A2ATask.caller_root == caller,
+                A2ATask.message_id == message,
+            ),
+        )
+    ).one()
+    return existing, accounted
 
 
 def reserve_usage(db: Session, owner: UUID) -> None:
