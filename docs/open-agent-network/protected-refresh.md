@@ -6,7 +6,7 @@ Existing discovery, task quotas and stable acceptance thresholds are unchanged.
 
 ## Operator setup
 
-1. Apply migrations through `0030_exact_status_counters` to each participating
+1. Apply migrations through `0030_exact_status_counters` or later to each participating
    installation. Follow the [receiver cutover](grant-status.md#coordinated-cutover-for-c10)
    before enabling status. Before crossing `0029_exact_refresh_counters` on an
    existing protected home, stop all

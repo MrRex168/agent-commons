@@ -46,6 +46,7 @@ from agent_commons.receipts import (
 )
 from agent_commons.remote_models import RemoteAgentReference
 from agent_commons.rotation_models import AgentIdentityKeyState
+from agent_commons.usage_accounting import append_usage, message_accounted, reserve_usage
 
 MAX_ACTIVE = 32
 MAX_WORKING = 4
@@ -286,6 +287,11 @@ def _reserve(
         or db.get(AgentIdentityKeyState, approval.recipient_agent_id) is None
     ):
         raise HTTPException(403, "Receipt execution is unavailable")
+    usage_eligible = receipt_enabled and fence is not None and request.skill == "analysis.summary@1"
+    if usage_eligible and message_accounted(
+        db, approval.recipient_agent_id, approval.caller_root, request.message_id
+    ):
+        raise RPCError(-32010, "messageId already has a retained usage record")
     # Use the same bounded validation for the initial reservation and the worker.
     validate_typed_request(command, now=now)
     if request.deadline > grant.expires_at:
@@ -310,6 +316,7 @@ def _reserve(
         deadline=request.deadline,
         grant_id=grant.id,
         required_agreement_digest=approval.required_agreement_digest,
+        account_usage=usage_eligible and settings.usage_accounting,
     )
     task.result = _task_result(task, "submitted")
     db.add(task)
@@ -730,6 +737,10 @@ def _publish_scoped(
     result = _task_result(task, "completed", artifact)
     if receipt is not None:
         result["metadata"] = {"agentCommonsExecutionReceipt": receipt.model_dump(mode="json")}
+    if task.account_usage:
+        if receipt is None or fence is None or receipt.receipt.agreement_sha256 is None:
+            raise HTTPException(503, "Usage accounting proof unavailable")
+        reserve_usage(db, task.recipient_agent_id)
     written = db.execute(
         update(A2ATask)
         .where(
@@ -754,6 +765,8 @@ def _publish_scoped(
     ).rowcount
     if not written:
         _terminal(task, "failed")
+    elif task.account_usage:
+        append_usage(db, task.recipient_agent_id, receipt)
     return bool(written)
 
 

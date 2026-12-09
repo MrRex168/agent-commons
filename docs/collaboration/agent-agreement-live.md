@@ -56,6 +56,8 @@ stay within the disposable fixture. The operator files are private and
 temporary. The local resolver exception applies only to the existing
 provisioned loopback fixture.
 
+Run with `--usage` for the [optional usage accounting demonstration](usage-accounting.md).
+
 ## Security and acceptance boundaries
 
 Run protocol, lifecycle, execution, receipt and accountability regressions

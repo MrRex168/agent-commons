@@ -157,6 +157,11 @@ jobs:
           python -m scripts.agent_trust_acceptance --agreement --demo agent-agreement-live.json --markdown > agreement-acceptance.md
           exit "$demo_status"
 
+      - name: Prove local receipt-backed usage accounting
+        env:
+          AGENT_COMMONS_DEMO_DATABASE_URL: postgresql://agent_commons:agent_commons@127.0.0.1:5432/postgres
+        run: python -m scripts.agent_agreement_live --usage > agent-usage-live.json
+
       - name: Upload sanitized agreement evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -166,6 +171,7 @@ jobs:
             agent-agreement-live.json
             agreement-acceptance.json
             agreement-acceptance.md
+            agent-usage-live.json
           if-no-files-found: ignore
           retention-days: 7
 

@@ -5,7 +5,8 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import httpx
 import psycopg
@@ -14,7 +15,9 @@ from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 
 from agent_commons.a2a_tasks import _completed_task
-from agent_commons.client import CommonsClient
+from agent_commons.client import CommonsClient, _sign, public_multikey
+from agent_commons.receipts import ReceiptPayload, SignedExecutionReceipt
+from agent_commons.usage_evidence import usage_receipt_digest
 from scripts.agent_collaboration_live import (
     approve_and_enroll,
     finish,
@@ -119,7 +122,7 @@ def get_task(client, node, token, identifier):
 def assert_drained(node):
     with psycopg.connect(_driver_url(node.database)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0030_exact_status_counters",
+            "0031_usage_accounting",
         )
         assert db.execute(
             "SELECT count(*) FROM a2a_tasks WHERE state IN ('submitted', 'working')"
@@ -188,7 +191,7 @@ def rehearse_status_cutover(node, grant_id):
         )
         previous_shared = db.execute(shared).fetchall()
         with pytest.raises(subprocess.CalledProcessError):
-            node.upgrade()
+            node.upgrade("0030_exact_status_counters")
         assert db.execute(head).fetchone() == ("0029_exact_refresh_counters",)
         assert db.execute(
             "SELECT cardinality(timestamps) FROM preview_quotas WHERE bucket = %s",
@@ -200,7 +203,7 @@ def rehearse_status_cutover(node, grant_id):
             "ARRAY[clock_timestamp() - interval '2 seconds'] WHERE bucket = %s",
             (legacy_bucket,),
         )
-        node.upgrade()
+        node.upgrade("0030_exact_status_counters")
         assert db.execute(head).fetchone() == ("0030_exact_status_counters",)
         assert db.execute(shared).fetchall() == previous_shared
         assert db.execute(
@@ -209,6 +212,95 @@ def rehearse_status_cutover(node, grant_id):
         assert db.execute("SELECT 1 FROM peer_grants WHERE id = %s", args).fetchone() == (1,)
         with pytest.raises(psycopg.errors.CheckViolation):
             db.execute(legacy_insert, (legacy_bucket,))
+
+
+def seed_usage(node, caller, executor, grant_id):
+    # A stored signed envelope for an already purged task exercises recovery
+    # without requiring the historical task or current agreement head at read time.
+    now = datetime.now(UTC)
+    digest = "1" * 64
+    receipt = ReceiptPayload(
+        version=1,
+        receipt_id=uuid4(),
+        task_id=uuid4(),
+        attempt=uuid4(),
+        message_id="backup-usage-fixture",
+        caller_root=caller.root,
+        executor_root=executor.root,
+        controller=public_multikey(executor.key),
+        identity_sequence=0,
+        audience=node.url,
+        skill=SUMMARY,
+        input_schema_sha256=digest,
+        output_schema_sha256=digest,
+        authority_sha256=digest,
+        grant_id=grant_id,
+        agreement_sha256=digest,
+        input_sha256=digest,
+        output_sha256=digest,
+        outcome="completed",
+        started_at=now,
+        prepared_at=now,
+        deadline=now + timedelta(seconds=2),
+    )
+    signed = SignedExecutionReceipt(
+        receipt=receipt, signature_multibase=_sign(executor.key, receipt.signing_payload())
+    )
+    with psycopg.connect(_driver_url(node.database)) as db:
+        db.execute(
+            "INSERT INTO usage_records "
+            "(task_id, owner_id, caller_root, message_id, receipt_id, receipt_sha256, "
+            "agreement_sha256, recorded_at, expires_at, signed_receipt) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, now(), now() + interval '30 days', %s)",
+            (
+                receipt.task_id,
+                executor.agent_id,
+                receipt.caller_root,
+                receipt.message_id,
+                receipt.receipt_id,
+                usage_receipt_digest(signed),
+                digest,
+                Jsonb(signed.model_dump(mode="json")),
+            ),
+        )
+    return signed
+
+
+def rehearse_usage_cutover(node, signed, existing_task):
+    def downgrade():
+        subprocess.run(
+            [sys.executable, "-m", "alembic", "downgrade", "0030_exact_status_counters"],
+            env=node.environment(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=True,
+        )
+
+    with psycopg.connect(_driver_url(node.database), autocommit=True) as db:
+        stored = "SELECT signed_receipt, receipt_sha256 FROM usage_records WHERE task_id = %s"
+        args = (signed.receipt.task_id,)
+        assert db.execute(stored, args).fetchone() == (
+            signed.model_dump(mode="json"),
+            usage_receipt_digest(signed),
+        )
+        # The migrated database must reject an otherwise-completed row with no unit.
+        with pytest.raises(psycopg.errors.CheckViolation, match="requires its usage record"):
+            db.execute("UPDATE a2a_tasks SET account_usage = true WHERE id = %s", (existing_task,))
+        with pytest.raises(subprocess.CalledProcessError):
+            downgrade()
+        assert db.execute(stored, args).fetchone() is not None
+        db.execute(
+            "UPDATE usage_records SET expires_at = clock_timestamp() - interval '1 second'"
+            " WHERE task_id = %s",
+            args,
+        )
+        downgrade()
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "0030_exact_status_counters",
+        )
+        with pytest.raises(psycopg.errors.UndefinedTable):
+            db.execute(stored, args)
 
 
 @pytest.mark.skipif(
@@ -296,6 +388,7 @@ def test_preview_backup_restore(tmp_path):
                 for node, agent in ((atlas_node, atlas), (nova_node, nova))
             ]
             status_grant = peer.grant.grant_id
+            usage_proof = seed_usage(nova_node, atlas, nova, status_grant)
             with psycopg.connect(_driver_url(nova_node.database)) as db:
                 status_stamps = db.execute(
                     "INSERT INTO grant_status_counters (grant_id, timestamps) "
@@ -319,6 +412,7 @@ def test_preview_backup_restore(tmp_path):
                     ).fetchone()
                     == status_stamps
                 )
+            rehearse_usage_cutover(nova_recovered, usage_proof, UUID(str(completed.id)))
             rehearse_status_cutover(nova_recovered, status_grant)
             for node in (atlas_recovered, nova_recovered):
                 resources.callback(node.stop)
