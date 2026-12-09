@@ -103,11 +103,18 @@ jobs:
           AGENT_COMMONS_COLLABORATION_EVIDENCE_PATH: collaboration-live-evidence.json
         run: pytest -q tests/test_agent_collaboration_live.py
 
+      - name: Prove reciprocal known-peer task exchange
+        env:
+          AGENT_COMMONS_DEMO_DATABASE_URL: postgresql://agent_commons:agent_commons@127.0.0.1:5432/postgres
+        run: python -m scripts.agent_peer_exchange_live > peer-exchange-evidence.json
+
       - name: Upload sanitized typed collaboration evidence
         uses: actions/upload-artifact@v4
         with:
           name: collaboration-live-evidence
-          path: collaboration-live-evidence.json
+          path: |
+            collaboration-live-evidence.json
+            peer-exchange-evidence.json
           if-no-files-found: error
           retention-days: 7
 

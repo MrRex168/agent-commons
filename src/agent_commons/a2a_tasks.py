@@ -26,6 +26,7 @@ from agent_commons.db import SessionLocal
 from agent_commons.models import Agent
 from agent_commons.peer_enrollment import _authenticate_grant, authenticate_grant, require_audience
 from agent_commons.preview_limits import consume, consume_grant
+from agent_commons.usage_accounting import lookup_message
 
 router = APIRouter(tags=["a2a-tasks"])
 MAX_REQUEST_BYTES = 16_384
@@ -192,17 +193,15 @@ def _send_task(peer: A2ATaskPeer, params: SendParams) -> dict:
         if peer.expires_at <= now or db.get(Agent, peer.recipient_agent_id) is None:
             raise HTTPException(403, "A2A recipient or credential is unavailable")
         db.execute(delete(A2ATask).where(A2ATask.expires_at <= now))
-        existing = db.scalar(
-            select(A2ATask).where(
-                A2ATask.caller_root == peer.caller_root,
-                A2ATask.recipient_agent_id == peer.recipient_agent_id,
-                A2ATask.message_id == params.message.messageId,
-            )
+        existing, accounted = lookup_message(
+            db, peer.recipient_agent_id, peer.caller_root, params.message.messageId
         )
         if existing:
             if existing.skill is not None or existing.request_digest != digest:
                 raise RPCError(-32010, "messageId was used for different task content")
             return existing.result
+        if accounted:
+            raise RPCError(-32010, "messageId already has a retained usage record")
         if db.scalar(select(func.count()).select_from(A2ATask)) >= MAX_RETAINED_TASKS:
             raise RPCError(-32011, "A2A task storage is at capacity")
         task_id = uuid4()

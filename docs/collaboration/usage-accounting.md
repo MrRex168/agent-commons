@@ -60,7 +60,10 @@ publishing an accounted result without the corresponding row. The task
 and receipt keys are unique. The receiver retains the owner, caller and
 message key to prevent re-accounting after the original task expires.
 Eligible replays during task retention return the existing receipt. Once
-the task is gone, a retained message key rejects another eligible execution.
+the task is gone, a retained message key rejects reuse by the same caller
+and recipient across task profiles, including unsigned work. Use a fresh
+message ID for each new request. Other callers and recipients have their
+own message namespace.
 
 Records expire after 30 days. Reads hide expired rows, and the next
 accounted publication prunes them before checking limits. The hard caps

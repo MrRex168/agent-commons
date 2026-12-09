@@ -46,7 +46,7 @@ from agent_commons.receipts import (
 )
 from agent_commons.remote_models import RemoteAgentReference
 from agent_commons.rotation_models import AgentIdentityKeyState
-from agent_commons.usage_accounting import append_usage, message_accounted, reserve_usage
+from agent_commons.usage_accounting import append_usage, lookup_message, reserve_usage
 
 MAX_ACTIVE = 32
 MAX_WORKING = 4
@@ -249,12 +249,8 @@ def _reserve(
     if not _enabled(approval, request.skill):
         raise HTTPException(403, "Typed task is not authorized")
     db.execute(delete(A2ATask).where(A2ATask.expires_at <= now))
-    existing = db.scalar(
-        select(A2ATask).where(
-            A2ATask.caller_root == approval.caller_root,
-            A2ATask.recipient_agent_id == approval.recipient_agent_id,
-            A2ATask.message_id == request.message_id,
-        )
+    existing, accounted = lookup_message(
+        db, approval.recipient_agent_id, approval.caller_root, request.message_id
     )
     if existing is not None:
         if (
@@ -274,6 +270,8 @@ def _reserve(
         ):
             raise HTTPException(403, "An active agreement is required")
         return existing.result
+    if accounted:
+        raise RPCError(-32010, "messageId already has a retained usage record")
     if approval.required_agreement_digest is not None:
         if fence is None or fence.expires_at <= _clock(db):
             raise HTTPException(403, "An active agreement is required")
@@ -288,10 +286,6 @@ def _reserve(
     ):
         raise HTTPException(403, "Receipt execution is unavailable")
     usage_eligible = receipt_enabled and fence is not None and request.skill == "analysis.summary@1"
-    if usage_eligible and message_accounted(
-        db, approval.recipient_agent_id, approval.caller_root, request.message_id
-    ):
-        raise RPCError(-32010, "messageId already has a retained usage record")
     # Use the same bounded validation for the initial reservation and the worker.
     validate_typed_request(command, now=now)
     if request.deadline > grant.expires_at:

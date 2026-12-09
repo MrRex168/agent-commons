@@ -1,6 +1,8 @@
 """Atomic optional receiver usage accounting over both A2A bindings."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 
 import pytest
@@ -13,8 +15,9 @@ from test_agreement_lifecycle import activate, revoke
 from test_scoped_authority import ARTIFACT, send_scoped
 
 from agent_commons import typed_tasks, usage_accounting
+from agent_commons.a2a_tasks import RPCError, SendParams, _send_task
 from agent_commons.client import _sign
-from agent_commons.config import settings
+from agent_commons.config import A2ATaskPeer, settings
 from agent_commons.db import SessionLocal
 from agent_commons.receipt_routes import router as receipt_router
 from agent_commons.receipts import ReceiptContext, ReceiptPayload, ReceiptSignature
@@ -153,6 +156,66 @@ def test_retention_caps_and_old_message_protection(accounting, monkeypatch, cap)
     with SessionLocal() as db:
         (saved,) = db.scalars(select(UsageRecord)).all()
         assert saved.task_id == second and saved.agreement_sha256 == terms.digest()
+
+
+def test_retained_message_blocks_unsigned_replay_without_blocking_fresh_work(
+    accounting, monkeypatch
+):
+    bound, client = accounting
+    terms, _, _, inputs, _, http, grant, legacy = bound
+    body, first, signature = stage(bound)
+    assert publish(client, first, signature).status_code == 200
+    with SessionLocal.begin() as db:
+        db.delete(db.get(typed_tasks.A2ATask, first))
+    monkeypatch.setattr(settings, "usage_accounting", False)
+
+    unsigned = deepcopy(body)
+    message = unsigned["params"]["message"]
+    message_id = message["messageId"]
+    fields = message["parts"][0]["data"]
+    fields.pop("receipt")
+    fields["deadline"] = (datetime.now(UTC) + timedelta(seconds=15)).isoformat()
+    for native in (False, True):
+        assert send_scoped(http, grant, unsigned, native=native).json()["error"]["code"] == -32010
+    fields["authority_digest"] = legacy.authority.digest()
+    for native in (False, True):
+        assert send_scoped(http, legacy, unsigned, native=native).json()["error"]["code"] == -32010
+
+    # The text path uses the same caller/recipient/message namespace.
+    peer = A2ATaskPeer(
+        token_sha256="0" * 64,
+        caller_root=terms.caller_root,
+        recipient_agent_id=inputs["owner"],
+        scopes={"message/send"},
+        expires_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    text_params = SendParams.model_validate(
+        {
+            "message": {
+                "kind": "message",
+                "role": "user",
+                "messageId": message_id,
+                "parts": [{"kind": "text", "text": "synthetic content"}],
+            }
+        }
+    )
+    with pytest.raises(RPCError) as denied:
+        _send_task(peer, text_params)
+    assert denied.value.code == -32010
+    assert typed_tasks.claim() is None
+    different_caller = peer.model_copy(update={"caller_root": "sha256:" + "1" * 64})
+    assert _send_task(different_caller, text_params)["status"]["state"] == "completed"
+
+    assert "error" not in submit(http, legacy, native=True)[1].json()
+    fresh = typed_tasks.claim()
+    assert typed_tasks.finish(fresh, ARTIFACT)
+    assert row(fresh.id).state == "completed"
+    assert [item["task_id"] for item in client.get(USAGE, headers=OWNER).json()["items"]] == [
+        str(first)
+    ]
+    with SessionLocal.begin() as db:
+        db.get(UsageRecord, first).expires_at = db.scalar(select(func.clock_timestamp()))
+    assert _send_task(peer, text_params)["status"]["state"] == "completed"
 
 
 def test_optional_accounting_does_not_change_ordinary_work(accounting, monkeypatch):
