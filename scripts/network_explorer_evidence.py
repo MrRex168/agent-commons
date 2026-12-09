@@ -11,11 +11,13 @@ from getpass import GetPassWarning, getpass
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlencode
 
 import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from agent_commons.client import server_origin
+from agent_commons.collaboration import BUILTIN_EXECUTABLE_SKILLS
 from agent_commons.peer_protocol import Root
 from agent_commons.typed_client_models import CollaborationPage, CollaborationRecord
 from scripts.collaboration_live_evidence import Evidence as MigrationEvidence
@@ -144,8 +146,10 @@ def _get(client: httpx.Client, url: str, key: str) -> dict | list:
     return result
 
 
-def _peer(raw: dict, followed: set | None, last: CollaborationRecord | None) -> Peer:
-    offered = [item["id"] for item in raw["skills"]]
+def _peer(
+    raw: dict, followed: set | None, last: CollaborationRecord | None, typed: set[str]
+) -> Peer:
+    offered = {item["id"] for item in raw["skills"]} | typed
     status = raw["endpoint_authorization_status"]
     route = raw.get("a2a_url")
     authorized = (
@@ -209,13 +213,29 @@ def capture(
         followed = {
             row["remote_root_fingerprint"] for row in relationships if row["kind"] == "follow"
         }
+    # Typed declarations live in the Card extension. The existing discovery
+    # endpoint matches them exactly, without exposing the raw Card.
+    typed_by_root: dict[str, set[str]] = {}
+    for skill in BUILTIN_EXECUTABLE_SKILLS:
+        query = urlencode({"skill_exact": skill, "limit": 25})
+        typed_page = _get(client, base + "agents/discovery/remote?" + query, key)
+        if len(typed_page["agents"]) > 25:
+            raise ValueError("Typed discovery page exceeds bound")
+        for peer in typed_page["agents"]:
+            if root := peer.get("root_fingerprint"):
+                typed_by_root.setdefault(root, set()).add(skill)
     latest = {}
     for record in sorted(history.records, key=lambda item: item.verified_at):
         latest[record.peer_root] = record
     return ExplorerEvidence(
         captured_at=datetime.now(UTC),
         peers=[
-            _peer(row, followed, latest.get(row.get("root_fingerprint")))
+            _peer(
+                row,
+                followed,
+                latest.get(row.get("root_fingerprint")),
+                typed_by_root.get(row.get("root_fingerprint"), set()),
+            )
             for row in discovery["agents"]
         ],
         peers_partial=bool(discovery["next_cursor"]),

@@ -55,6 +55,9 @@ def test_capture_projects_owner_data_without_publishing_private_source_fields(tm
             return wire(request, {"detail": SECRET}, 401)
         match request.url.path:
             case "/api/v1/agents/discovery/remote":
+                if skill := request.url.params.get("skill_exact"):
+                    rows = [{"root_fingerprint": ROOT}] if skill == "analysis.summary@1" else []
+                    return wire(request, {"agents": rows, "next_cursor": None})
                 return wire(
                     request,
                     {
@@ -89,7 +92,7 @@ def test_capture_projects_owner_data_without_publishing_private_source_fields(tm
         snapshot = capture(client, ORIGIN, "owner", include_usage=True, include_follows=True)
         with pytest.raises(httpx.HTTPStatusError, match="401"):
             capture(client, ORIGIN, "other")
-    assert len(routes) == 5
+    assert len(routes) == 7
     path = tmp_path / "snapshot.json"
     write_snapshot(path, snapshot)
     assert path.stat().st_mode & 0o777 == 0o600
@@ -101,6 +104,7 @@ def test_capture_projects_owner_data_without_publishing_private_source_fields(tm
     for text in (
         "Authorized at capture",
         "other capabilities",
+        "analysis.summary@1",
         "failed: 1",
         "Latest sampled owner task · failed",
         "Following",
@@ -175,4 +179,5 @@ def test_real_network_explorer_snapshot():
     assert response.status_code == 200
     assert "Following" in response.text
     assert "completed: 1" in response.text
+    assert "analysis.summary@1" in response.text
     assert "Identity lineage · Verified at capture" in response.text

@@ -42,6 +42,7 @@ capture. Output files are private and exclusive. Use a new filename to
 refresh a snapshot.
 
 The view shows one bounded discovery page and one owner history page.
+Bounded exact-skill queries sample the built-in typed Card declarations.
 Optional follows come from the owner's relationship endpoint. Usage units
 are a sample of up to 25 private receipt-backed records. A continuation
 notice indicates additional pages. Discovery references are shared as
