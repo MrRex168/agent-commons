@@ -21,9 +21,10 @@ from scripts.agent_collaboration_live import (
     local_dispatch,
     task_arguments,
 )
-from scripts.agent_internet_live import card_path, register, request, require, resolve, rpc
+from scripts.agent_internet_live import card_path, follow, register, request, require, resolve, rpc
 from scripts.agent_internet_live_support import Server, isolated_databases, make_tls
 from scripts.collaboration_live_evidence import SUMMARY
+from scripts.network_explorer_evidence import capture, migration_from_evidence, write_snapshot
 
 LABELS = ("atlas", "source")
 EXPECTED = {"count": 3, "total": 4, "minimum": -1, "maximum": 3}
@@ -39,7 +40,7 @@ class ExchangeServer(Server):
         return environment
 
 
-def demonstrate(http, nodes, cert, key, tls):
+def demonstrate(http, nodes, cert, key, tls, *, explorer=False):
     atlas_node, nova_node = (nodes[label] for label in LABELS)
     cards = [
         node.url + card_path(name)
@@ -79,6 +80,8 @@ def demonstrate(http, nodes, cert, key, tls):
         atlas_reference = resolve(http, nova_node, nova, atlas_node, atlas.name)
         check_discovery(atlas_sdk, SUMMARY, nova, nova_node)
         check_discovery(nova_sdk, SUMMARY, atlas, atlas_node)
+        if explorer:
+            follow(http, atlas_node, atlas, nova_reference)
 
         # A resolved signed Card and a home credential grant no peer task access.
         request(
@@ -156,9 +159,23 @@ def demonstrate(http, nodes, cert, key, tls):
             nova_sdk.get_task_status(second.reference, grant=to_atlas) == second,
             "Revocation affected the opposite direction",
         )
+        if explorer:
+            denied = capture(http, atlas_node.url, atlas.api_key, include_follows=True)
+            require(
+                denied.activity == ["completed"] and any(peer.following for peer in denied.peers),
+                "Explorer did not capture the owner's observations",
+            )
+            reverse_view = capture(http, nova_node.url, nova.api_key, include_follows=True)
+            require(
+                reverse_view.activity == ["completed"]
+                and not any(peer.following for peer in reverse_view.peers),
+                "Explorer exposed a relationship across owners",
+            )
+            return denied
+    return None
 
 
-def run(admin_dsn):
+def run(admin_dsn, *, explorer=False):
     with TemporaryDirectory(prefix="agent-peer-exchange-") as directory:
         cert, key, tls = make_tls(Path(directory))
         with isolated_databases(admin_dsn, LABELS) as databases, ExitStack() as resources:
@@ -169,17 +186,25 @@ def run(admin_dsn):
                 label: ExchangeServer.provision(resources, database)
                 for label, database in databases.items()
             }
-            demonstrate(http, nodes, cert, key, tls)
+            return demonstrate(http, nodes, cert, key, tls, explorer=explorer)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--explorer", type=Path)
+    parser.add_argument("--migration-evidence", type=Path)
+    args = parser.parse_args()
+    if args.migration_evidence and not args.explorer:
+        parser.error("--migration-evidence requires --explorer")
     dsn = os.environ.get("AGENT_COMMONS_DEMO_DATABASE_URL")
     if not dsn:
         parser.error("Set AGENT_COMMONS_DEMO_DATABASE_URL to a disposable PostgreSQL URL")
     try:
-        run(dsn)
+        snapshot = run(dsn, explorer=args.explorer is not None)
+        if args.explorer:
+            if args.migration_evidence:
+                snapshot.migration = migration_from_evidence(args.migration_evidence)
+            write_snapshot(args.explorer, snapshot)
     except Exception as exc:
         print(json.dumps({"status": "FAIL", "environment": "disposable-loopback-https"}))
         detail = exc.reason if isinstance(exc, TypedTaskError) else type(exc).__name__

@@ -78,3 +78,6 @@ This fixture models separate operators on one host with a temporary trust
 root. Its local address exception is confined to the test fixture.
 Independent public HTTPS deployment, operator-run migration, security and
 capacity acceptance still require their existing evidence.
+
+For an owner-local snapshot of signed routes, follows and task outcomes, see
+[Local network explorer](network-explorer.md).
