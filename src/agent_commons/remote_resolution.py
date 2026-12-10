@@ -26,6 +26,7 @@ from agent_commons.endpoint_authorization import (
 )
 from agent_commons.lineage import PortableIdentityLineage, verify_lineage
 from agent_commons.models import Agent
+from agent_commons.peer_introduction import SovereignRoot
 from agent_commons.preview_limits import consume, shard
 from agent_commons.remote_models import EndpointStatus, RemoteAgentReference
 
@@ -35,6 +36,7 @@ MAX_AGENT_CARD_BYTES = 512 * 1024
 
 class RemoteAgentResolveRequest(BaseModel):
     agent_card_url: HttpUrl
+    expected_root: SovereignRoot | None = None
 
 
 class RemoteAgentReferenceProfile(BaseModel):
@@ -270,6 +272,7 @@ def _store_reference(
     db: Session,
     *,
     expected_id: uuid.UUID | None = None,
+    expected_root: SovereignRoot | None = None,
 ) -> RemoteAgentReference:
     if (
         len(card_url) > 500
@@ -280,6 +283,10 @@ def _store_reference(
         raise HTTPException(status_code=422, detail="Remote Agent Card fields exceed size limits")
     lineage, signed = _verified_identity(card_url, card)
     root = lineage.root_fingerprint if lineage else None
+    if expected_root is not None and root != expected_root:
+        raise HTTPException(
+            status_code=422, detail="Card does not verify the expected sovereign root"
+        )
     controller = lineage.current_public_key_multibase if lineage else None
     sequence = lineage.sequence if lineage else None
     claim = signed.authorization if signed else None
@@ -355,7 +362,7 @@ def resolve_remote_agent(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
-    reference = _store_reference(card_url, card, db)
+    reference = _store_reference(card_url, card, db, expected_root=payload.expected_root)
     return _profile(reference)
 
 

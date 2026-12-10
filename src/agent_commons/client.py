@@ -61,6 +61,7 @@ from agent_commons.endpoint_authorization import (
 from agent_commons.identity_crypto import ED25519_MULTICODEC_PREFIX, identity_fingerprint
 from agent_commons.lineage_protocol import PortableIdentityLineage
 from agent_commons.outbound_a2a import BoundGrant, DestinationApproval, TaskStatistics, statistics
+from agent_commons.peer_introduction import PeerIntroduction
 from agent_commons.peer_protocol import (
     CollaborationMethod,
     EnrollmentChallenge,
@@ -1355,12 +1356,26 @@ class CommonsClient:
         return task
 
     def resolve_peer(self, card_url: str) -> PeerVerification:
-        result = self._request(
-            "Peer resolution",
-            "POST",
-            "agents/remote/resolve",
-            body={"agent_card_url": canonical_endpoint_url(card_url)},
+        return self._resolve_peer({"agent_card_url": canonical_endpoint_url(card_url)})
+
+    def resolve_introduction(self, introduction: PeerIntroduction) -> PeerVerification:
+        """Resolve one explicitly selected hint using the home resolver and its normal quota."""
+        peer = self._resolve_peer(
+            {
+                "agent_card_url": introduction.card_url,
+                "expected_root": introduction.root_fingerprint,
+            }
         )
+        if (
+            peer.root_fingerprint != introduction.root_fingerprint
+            or not peer.lineage_verified
+            or peer.endpoint_authorization_status != "authorized"
+        ):
+            raise CommonsError("Introduced peer identity and endpoint could not be verified")
+        return peer
+
+    def _resolve_peer(self, body: dict[str, str]) -> PeerVerification:
+        result = self._request("Peer resolution", "POST", "agents/remote/resolve", body=body)
         return _peer_verification(result)
 
     def discover_capability_evidence(self, reference_id: UUID) -> list[CapabilityVerification]:

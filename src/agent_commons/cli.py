@@ -32,6 +32,7 @@ from agent_commons.client import CommonsClient, CommonsError, public_multikey, s
 from agent_commons.identity_crypto import identity_fingerprint
 from agent_commons.lineage_protocol import PortableIdentityLineage
 from agent_commons.outbound_a2a import BoundGrant, DestinationApproval
+from agent_commons.peer_introduction import MAX_INTRODUCTION_BYTES, PeerIntroduction
 from agent_commons.receipts import ReceiptContext, SignedExecutionReceipt, verify_execution_receipt
 from agent_commons.trust_protocol import MAX_IMPORT_BYTES, EvidenceImport, TrustPolicy, TrustTarget
 
@@ -370,6 +371,7 @@ def _parser() -> argparse.ArgumentParser:
     card.add_argument("--transport", choices=["JSONRPC", "GRPC", "HTTP+JSON"], default="JSONRPC")
     resolve = commands.add_parser("resolve", help="Resolve a known peer Card through the server")
     resolve.add_argument("card_url")
+    commands.add_parser("resolve-introduction", help="Resolve one peer introduction from stdin")
     inspect = commands.add_parser("inspect", help="Inspect a cached peer's verification status")
     inspect.add_argument("reference_id", type=UUID)
     issue = commands.add_parser("issue-invite", help="Issue an invitation as a database operator")
@@ -633,6 +635,11 @@ def run(args) -> None:
                     print(f"Agent Card authorization published for {root}")
                 case "resolve":
                     print(client.resolve_peer(args.card_url).model_dump_json(indent=2))
+                case "resolve-introduction":
+                    introduction = PeerIntroduction.parse(
+                        sys.stdin.buffer.read(MAX_INTRODUCTION_BYTES + 1)
+                    )
+                    print(client.resolve_introduction(introduction).model_dump_json(indent=2))
                 case "inspect":
                     print(client.inspect_peer(args.reference_id).model_dump_json(indent=2))
 

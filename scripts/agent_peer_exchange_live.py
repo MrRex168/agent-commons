@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 
 from agent_commons.client import CommonsClient, TypedTaskError
+from agent_commons.peer_introduction import PeerIntroduction
 from scripts.agent_collaboration_live import (
     approve_and_enroll,
     check_discovery,
@@ -21,7 +22,7 @@ from scripts.agent_collaboration_live import (
     local_dispatch,
     task_arguments,
 )
-from scripts.agent_internet_live import card_path, follow, register, request, require, resolve, rpc
+from scripts.agent_internet_live import REMOTE, card_path, follow, register, request, require, rpc
 from scripts.agent_internet_live_support import Server, isolated_databases, make_tls
 from scripts.collaboration_live_evidence import SUMMARY
 from scripts.network_explorer_evidence import capture, migration_from_evidence, write_snapshot
@@ -76,8 +77,21 @@ def demonstrate(http, nodes, cert, key, tls, *, explorer=False):
                 location_sequence=1,
                 capability_skills=[SUMMARY],
             )
-        nova_reference = resolve(http, atlas_node, atlas, nova_node, nova.name)
-        atlas_reference = resolve(http, nova_node, nova, atlas_node, atlas.name)
+        # Simulate exchanging one portable public hint in each direction.
+        nova_hint = PeerIntroduction(version="1", card_url=cards[1], root_fingerprint=nova.root)
+        atlas_hint = PeerIntroduction(version="1", card_url=cards[0], root_fingerprint=atlas.root)
+        nova_peer = atlas_sdk.resolve_introduction(
+            PeerIntroduction.parse(nova_hint.model_dump_json().encode())
+        )
+        atlas_peer = nova_sdk.resolve_introduction(
+            PeerIntroduction.parse(atlas_hint.model_dump_json().encode())
+        )
+        nova_reference = request(
+            http, "GET", atlas_node, f"{REMOTE}/{nova_peer.id}", token=atlas.api_key
+        )
+        atlas_reference = request(
+            http, "GET", nova_node, f"{REMOTE}/{atlas_peer.id}", token=nova.api_key
+        )
         check_discovery(atlas_sdk, SUMMARY, nova, nova_node)
         check_discovery(nova_sdk, SUMMARY, atlas, atlas_node)
         if explorer:
