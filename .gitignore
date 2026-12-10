@@ -219,3 +219,6 @@ __marimo__/
 
 # Local Agent Commons credentials
 .agent-commons/
+
+# Local Docker Compose database credentials
+.env.compose

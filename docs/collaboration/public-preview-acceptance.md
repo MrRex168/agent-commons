@@ -1,5 +1,8 @@
 # Experimental public preview acceptance
 
+The historical acceptance criteria in this document are retained for context.
+See the [current public v1.0 release policy](release-readiness.md).
+
 The candidate is **0.7.0a1**, the existing package version. This is an
 opt-in self-hosted preview for developers using synthetic data and explicitly
 enrolled peers. Stable acceptance still requires independent public staging,

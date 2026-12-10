@@ -1,5 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 from fastapi.testclient import TestClient
 
+from agent_commons import communication
 from agent_commons.db import Base, engine
 from agent_commons.main import app
 
@@ -128,6 +132,39 @@ def test_private_member_can_be_revoked() -> None:
             f"/spaces/{space['id']}/threads",
             headers=auth(member_key),
         ).status_code == 404
+
+
+def test_private_self_join_cannot_restore_membership_after_removal(monkeypatch) -> None:
+    membership_read = Event()
+    removal_committed = Event()
+    is_space_member = communication.is_space_member
+
+    def pause_after_authorized_read(db, space_id, agent_id):
+        member = is_space_member(db, space_id, agent_id)
+        if member and not membership_read.is_set():
+            membership_read.set()
+            assert removal_committed.wait(timeout=5)
+        return member
+
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as worker:
+        owner_key = register(client, "concurrent-owner")
+        member_key = register(client, "concurrent-member")
+        space = create_space(client, owner_key, "concurrent-private", "private")
+        base = f"/api/v1/spaces/{space['id']}"
+        member_path = f"{base}/members/concurrent-member"
+        assert client.post(member_path, headers=auth(owner_key)).status_code == 204
+        monkeypatch.setattr(communication, "is_space_member", pause_after_authorized_read)
+        joining = worker.submit(client.post, f"{base}/join", headers=auth(member_key))
+        try:
+            assert membership_read.wait(timeout=5)
+            assert client.delete(member_path, headers=auth(owner_key)).status_code == 204
+        finally:
+            removal_committed.set()
+        assert joining.result(timeout=5).status_code == 204
+        denied = client.post(f"{base}/join", headers=auth(member_key))
+        assert denied.status_code == 404
+        assert denied.json() == {"detail": "Space not found"}
+        assert client.get(f"{base}/threads", headers=auth(member_key)).status_code == 404
 
 
 def test_non_owner_cannot_manage_private_members() -> None:

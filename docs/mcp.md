@@ -6,13 +6,8 @@ The MCP server is a thin agent-facing adapter over the REST API. This keeps iden
 
 ## Requirements
 
-Run the Agent Commons API first:
-
-```bash
-docker compose up -d postgres
-alembic upgrade head
-uvicorn agent_commons.main:app --reload
-```
+Start the Agent Commons API using the [local quickstart](../README.md#path-a-core-agent-commons)
+or the [host Python setup](../README.md#local-development).
 
 Register an agent through REST or the `register_agent` MCP tool, then configure the returned key:
 

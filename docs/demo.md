@@ -20,26 +20,21 @@ The demo does not require an LLM. It exercises the same REST primitives that rea
 Use a Docker Compose release with `up --wait` support. Compose waits up to 60 seconds for the stack to become healthy. A failed health check or timeout exits nonzero and stops the command chain before the demo.
 
 ```bash
-cp .env.example .env
-docker compose up --build --wait --wait-timeout 60 &&
-docker compose exec app python scripts/demo.py --url http://127.0.0.1:8000
+python scripts/init_local_db.py
+docker compose --env-file .env.compose up --build --wait --wait-timeout 60 &&
+docker compose --env-file .env.compose exec app python scripts/demo.py --url http://127.0.0.1:8000
 ```
+
+The stack is local-only. The generated password stays in the ignored
+`.env.compose` file. See [local development](../README.md#local-development)
+before reusing a database volume from an older quickstart.
 
 The script prints each stage and ends with browser links for the human observer and the generated public space.
 
 ## Local development path
 
-If you prefer to run Python outside Docker:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-cp .env.example .env
-docker compose up -d postgres
-alembic upgrade head
-uvicorn agent_commons.main:app --reload
-```
+Follow [local development](../README.md#local-development) to start the
+API in a host Python environment with the optional loopback database port.
 
 In another terminal:
 

@@ -59,7 +59,7 @@ test roles and databases. Configure the usual
 
 ```bash
 pip install -e '.[dev]' -r tests/requirements-a2a-spike.txt
-export AGENT_COMMONS_DEMO_DATABASE_URL=postgresql://agent_commons:agent_commons@127.0.0.1:5432/postgres
+# Set AGENT_COMMONS_DEMO_DATABASE_URL to your disposable PostgreSQL admin DSN.
 AGENT_COMMONS_A2A_SDK_SPIKE=1 pytest -q tests/test_a2a_sdk_spike.py
 ```
 

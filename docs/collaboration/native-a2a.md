@@ -98,5 +98,5 @@ AGENT_COMMONS_A2A_SDK_SPIKE=1 pytest -q tests/test_a2a_sdk_spike.py tests/test_a
 
 The native wire test uses the upstream client and the Commons SDK with
 loopback HTTPS fixture address admission. Independent public deployments,
-third-party native receiver interoperability, and the stable 297/300
-capacity gate remain separate.
+third-party native receiver interoperability, and the 297/300 scalability
+benchmark remain separate from [public-release criteria](release-readiness.md).

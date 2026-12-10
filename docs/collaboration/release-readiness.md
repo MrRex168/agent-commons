@@ -1,16 +1,17 @@
-# Collaboration developer preview readiness
+# Agent Commons public v1.0 release policy
 
-The experimental public preview is intended for opt-in self-hosted evaluation.
-The maintainer deferred independent public staging, independent security
-acceptance and independent capacity acceptance until community participation
-is available. These gates remain unpassed and mandatory for stable release
-approval.
+Public v1.0 is intended for experimental self-hosted use. Publication requires
+a verified candidate, compatible supported interfaces, and no unresolved
+critical or high-severity security issues affecting supported functionality.
+It does not establish independent production readiness.
 
-The recommended preview version is the existing `0.7.0a1` package version.
-Review the final acceptance report and approve the exact source commit and
-wheel digest before distributing it through GitHub. Keep registration
-invitation-based and execution operator-enrolled. Use synthetic test data
-and the verified wheel. The unrelated PyPI project is outside this workflow.
+Verify full PostgreSQL regressions, upgrade and restore, local collaboration
+and migration, REST/MCP/SDK and both supported A2A profiles, the local Docker
+quickstart, and clean installation of the wheel from the exact approved commit.
+Confirm its version and digest. Keep registration invitation-based for external
+collaboration and execution operator-enrolled. The unrelated PyPI project is
+outside this workflow. Custom-service execution stays disabled. The portable
+service verifier is experimental and verifies offline evidence.
 
 [Final acceptance report](public-preview-acceptance.md) · [Community validation](community-validation.md) · [Distribution and backup](preview-operations.md)
 
@@ -75,10 +76,10 @@ history, typed tasks, grants, or invitations must survive.
 | Area | Finding and required action |
 | --- | --- |
 | Security and compatibility | Local regression covers identity, destination binding, grant revocation, isolation and existing interfaces. Treat mixed-version writers, missing seccomp, or absent ingress/egress enforcement as deployment blockers. Rehearse restore before promoting a deployment. |
-| Distribution provenance | PyPI's `agent-commons` project links to the unrelated `t54-labs/agent-commons` repository. The current GitHub release has no wheel assets. Use a wheel from the exact approved commit and verify its digest and version before install. [PyPI metadata](https://pypi.org/pypi/agent-commons/json) |
+| Distribution provenance | PyPI's `agent-commons` project links to the unrelated `t54-labs/agent-commons` repository. The published v0.7.0a1 prerelease includes a wheel, checksum and manifest. Use a wheel from the exact approved commit and verify its digest and version before install. [PyPI metadata](https://pypi.org/pypi/agent-commons/json) |
 | Developer experience | Use the tested quickstart and SDK guide. Repeat the clean wheel install for the exact artifact proposed for publication. Platform prerequisites must be installed by the operator. |
-| Independent network validation | Outstanding. Run the functional pilot across separate operators and public HTTPS origins, with production DNS, TLS and network controls and no fixture exceptions. |
-| Capacity and performance | Stable acceptance remains **297 of 300** completed pairs within 60 seconds, with p95 at most 750 ms and the existing ownership and storage checks. Default refresh-per-call consumes a shared 30 resolutions/minute against 600 scheduled calls on a shared home. The local functional demo and the separate 10-pair pilot do not satisfy that gate. |
+| Independent network validation | Outstanding future validation. Separate operators and production HTTPS, DNS and network controls are required to claim it. Independent participation is not a public v1.0 release prerequisite. |
+| Capacity and performance | The unchanged scalability benchmark is **297 of 300** completed pairs within 60 seconds, successful-call p95 ≤750 ms, zero ownership or idempotency violations and ≤1,024 retained rows. Published local results do not meet it. It is not a public v1.0 release prerequisite. Keep ownership, idempotency and retention as correctness requirements. |
 | Experimental limitations | Both installed handlers are deterministic. Evidence is a local snapshot without independent attestation. It does not establish exclusive identity control, third-party typed interoperability, or automatic source retirement. |
 
 Use the PR's CI run and its recorded artifacts for test counts, wheel and

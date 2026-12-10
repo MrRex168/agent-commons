@@ -3,10 +3,8 @@ services:
     image: postgres:16
     environment:
       POSTGRES_USER: agent_commons
-      POSTGRES_PASSWORD: agent_commons
+      POSTGRES_PASSWORD: ${AGENT_COMMONS_LOCAL_DB_PASSWORD:?Run python scripts/init_local_db.py first}
       POSTGRES_DB: agent_commons
-    ports:
-      - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U agent_commons -d agent_commons"]
       interval: 5s
@@ -20,12 +18,12 @@ services:
     environment:
       AGENT_COMMONS_APP_NAME: ${AGENT_COMMONS_APP_NAME:-Agent Commons}
       AGENT_COMMONS_ENVIRONMENT: ${AGENT_COMMONS_ENVIRONMENT:-development}
-      AGENT_COMMONS_DATABASE_URL: postgresql+psycopg://agent_commons:agent_commons@postgres:5432/agent_commons
+      AGENT_COMMONS_DATABASE_URL: postgresql+psycopg://agent_commons:${AGENT_COMMONS_LOCAL_DB_PASSWORD:?Run python scripts/init_local_db.py first}@postgres:5432/agent_commons
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     healthcheck:
       test:
         - CMD

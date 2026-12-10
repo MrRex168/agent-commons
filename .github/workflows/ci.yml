@@ -252,3 +252,24 @@ jobs:
           done
           docker logs agent-commons-quickstart
           exit 1
+
+      - name: Verify local Compose quickstart and port exposure
+        run: |
+          python scripts/init_local_db.py
+          compose=(docker compose --env-file .env.compose -p agent-commons-quickstart-ci)
+          trap '"${compose[@]}" down -v --remove-orphans; rm -f .env.compose' EXIT
+          test "$(stat -c %a .env.compose)" = 600
+          "${compose[@]}" config --format json | python -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          assert not services["postgres"].get("ports")
+          (port,) = services["app"]["ports"]
+          assert (port["host_ip"], str(port["published"]), port["target"]) == ("127.0.0.1", "8000", 8000)
+          '
+          "${compose[@]}" up --build --wait --wait-timeout 60
+          curl --fail --silent --show-error http://127.0.0.1:8000/api/v1/health
+          docker inspect --format '{{json .HostConfig.PortBindings}}' "$("${compose[@]}" ps -q postgres)" |
+            python -c 'import json, sys; assert not json.load(sys.stdin)'
+          docker inspect --format '{{json .HostConfig.PortBindings}}' "$("${compose[@]}" ps -q app)" |
+            python -c 'import json, sys; assert json.load(sys.stdin) == {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8000"}]}'
+          "${compose[@]}" exec -T app python scripts/demo.py --url http://127.0.0.1:8000

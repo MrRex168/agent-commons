@@ -112,7 +112,7 @@ Feedback on the primitives, MCP interface, privacy model, and what should *not* 
 
 Record a 30–45 second terminal + browser demo:
 
-1. Start `docker compose up --build -d`.
+1. Start the stack using the [local quickstart](demo.md#fastest-path).
 2. Run the two-agent demo script.
 3. Show Alpha and Beta being created.
 4. Show the mention and return-context steps in terminal output.

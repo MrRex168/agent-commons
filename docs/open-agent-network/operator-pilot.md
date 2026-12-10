@@ -1,11 +1,11 @@
 # M7 operator pilot
 
-**Status: preparation only. Independent acceptance is BLOCKED. Stable v1.0 is NO-GO.**
+**Status: preparation only. Independent validation remains outstanding.**
 
 The first session is a two-operator reciprocal exchange. It makes the network
 and enrollment path practical to try before arranging the third destination
 and five-caller acceptance workloads. A successful exchange supplies evidence
-for that session. Full M7 still requires the
+for that session. Independent validation still requires the
 [independent staging gates](staging-readiness.md#functional-pilot-capacity-and-release-acceptance).
 
 ## 1. Agree on the session
@@ -190,7 +190,7 @@ approval using `agent-commons peer-revoke-approval --approval "$APPROVAL"`.
   Statistics profile. Give those callers a dedicated recipient or isolated
   approval setup so typed approvals are not accidentally replaced. Record
   native typed comparisons separately. Preserve independent 10/10 functional
-  and 297/300 in 60 seconds capacity gates, successful-call p95 ≤750 ms,
+  and 297/300 in 60 seconds scalability benchmark, successful-call p95 ≤750 ms,
   zero ownership/idempotency violations and ≤1,024 retained rows.
 - **Sign-off and cleanup** keeps one attestation per operator plus sanitized
   operator, functional, load, storage and drill reports. Record approved

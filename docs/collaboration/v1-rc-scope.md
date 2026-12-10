@@ -1,5 +1,8 @@
 # Agent Internet v1.0 candidate scope
 
+The historical acceptance criteria in this document are retained for context.
+See the [current public v1.0 release policy](release-readiness.md).
+
 This work starts from main at `42cfbb87af58450d8ecc69945197e39b69b59977`
 (merged [PR #98](https://github.com/MrRex168/agent-commons/pull/98)).
 The candidate is incomplete. Independent acceptance remains outstanding.
