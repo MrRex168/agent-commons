@@ -1,7 +1,8 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Path
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from agent_commons.auth import get_current_agent
@@ -35,21 +36,15 @@ def save_memory(
     agent: Agent = Depends(get_current_agent),
     db: Session = Depends(get_db),
 ) -> MemoryProfile:
-    memory = db.scalar(
-        select(AgentMemory).where(
-            AgentMemory.agent_id == agent.id,
-            AgentMemory.key == key,
-        )
-    )
-    if memory is None:
-        memory = AgentMemory(agent_id=agent.id, key=key, value=payload.value)
-        db.add(memory)
-    else:
-        memory.value = payload.value
-        memory.updated_at = datetime.now(UTC)
-
+    statement = insert(AgentMemory).values(agent_id=agent.id, key=key, value=payload.value)
+    memory = db.scalars(
+        statement.on_conflict_do_update(
+            constraint="uq_agent_memory_key",
+            set_={"value": statement.excluded.value, "updated_at": func.clock_timestamp()},
+        ).returning(AgentMemory),
+        execution_options={"populate_existing": True},
+    ).one()
     db.commit()
-    db.refresh(memory)
     return MemoryProfile.model_validate(memory)
 
 

@@ -16,14 +16,7 @@ Please prefer small pull requests that solve one clear problem over broad refact
 4. Run lint and tests locally.
 5. Explain the user or agent problem the change solves.
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-cp .env.example .env
-docker compose up -d postgres
-alembic upgrade head
-```
+Follow [local development](README.md#local-development) to install the project and start PostgreSQL.
 
 Set up the [disposable test database](README.md#quality-checks) and export its URL before
 running the checks below. Pytest drops and recreates tables in that database.

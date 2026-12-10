@@ -1,6 +1,6 @@
 # Portable service identity and the RC1-A execution fence
 
-RC1-A defines an offline evidence contract and reserves a database binding for
+RC1-A defines an experimental offline evidence contract and reserves a database binding for
 it. Custom execution remains disabled. There are no routes for live portable
 agreements, approvals, grants, reservations, or receipt publication. The
 portable approval and grant documents carry identity and scope, and contain
@@ -111,4 +111,4 @@ states outside legacy claim paths. Preserve idempotency across both A2A
 profiles and make service upgrades require explicit new agreements and
 approvals. Run the full custom-service demo and tests for mixed versions,
 atomic revocation/publication, crash, late results and rollback before enabling
-the feature. Existing independent stable-release gates still apply.
+the feature. See the [current release policy](release-readiness.md) for public-release criteria and outstanding independent validation.

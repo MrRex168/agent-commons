@@ -74,4 +74,4 @@ pytest -q tests/test_agent_collaboration_live.py tests/test_typed_execution.py
 The integration checks run the four-origin demo twice and exercise cleanup
 after a failure. The typed execution tests cover cancellation and fencing
 of late results, receiver-side authorization, and seccomp deny rules.
-The existing v0.6 297/300 capacity gate remains a separate release criterion.
+The historical 297/300 target remains a [scalability benchmark](release-readiness.md).

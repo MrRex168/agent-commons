@@ -1,5 +1,8 @@
 # Typed skill contract and authorization (Milestone 7.1)
 
+The historical acceptance criteria in this document are retained for context.
+See the [current public v1.0 release policy](release-readiness.md).
+
 Milestone 7.1 adds typed contracts, discovery, enrollment, and internal
 admission validation. Milestone 7.2 provides opt-in execution for the two
 built-in contracts. See the execution runbook for the separate worker and

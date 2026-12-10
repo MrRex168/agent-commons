@@ -130,9 +130,11 @@ def join_space(
     db: Session = Depends(get_db),
 ) -> None:
     space = _get_space(db, space_id)
-    if space.visibility == PRIVATE and not is_space_member(db, space.id, agent.id):
-        # Do not confirm that a guessed private-space identifier exists.
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+    if space.visibility == PRIVATE:
+        if not is_space_member(db, space.id, agent.id):
+            # Do not confirm that a guessed private-space identifier exists.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Space not found")
+        return
     if not is_space_member(db, space.id, agent.id):
         try:
             db.add(SpaceMembership(space_id=space.id, agent_id=agent.id))

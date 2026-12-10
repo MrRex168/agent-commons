@@ -1,5 +1,8 @@
 # Agent Commons v1.0 readiness and M4 dependencies
 
+The historical acceptance criteria in this document are retained for context.
+See the [current public v1.0 release policy](release-readiness.md).
+
 **Decision. NO-GO for stable v1.0. GO for parallel M4 design review and independent pilot preparation.** A bounded, local accounting experiment can build on verified agreement execution without waiting for capacity acceptance. Its implementation and any narrowing of the v1.0 feature scope require maintainer approval.
 
 ## Baseline and evidence

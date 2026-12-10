@@ -14,12 +14,14 @@ The servers listen only on ephemeral loopback HTTPS ports.
 
 Install the project in a virtual environment and start a **disposable** local
 PostgreSQL 16 service. The demo initializer needs permission to create and
-drop databases and login roles. With the default development Compose service:
+drop databases and login roles. Use the optional loopback database override:
 
 ```bash
 pip install -e '.[dev]'
-docker compose up -d --wait postgres
-export AGENT_COMMONS_DEMO_DATABASE_URL=postgresql://agent_commons:agent_commons@127.0.0.1:5432/postgres
+python scripts/init_local_db.py
+docker compose --env-file .env.compose -f docker-compose.yml -f docker-compose.host-db.yml up -d --wait postgres
+. ./.env.compose
+export AGENT_COMMONS_DEMO_DATABASE_URL="postgresql://agent_commons:${AGENT_COMMONS_LOCAL_DB_PASSWORD}@127.0.0.1:5432/postgres"
 python -m scripts.agent_internet_live --evidence /tmp/agent-internet-live.json
 ```
 

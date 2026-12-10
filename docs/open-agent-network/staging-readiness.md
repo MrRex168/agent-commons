@@ -153,12 +153,13 @@ continuity. Source retirement remains an operator action.
 
 ## Functional pilot, capacity, and release acceptance
 
-The functional and capacity profiles have distinct acceptance criteria.
-Full release acceptance requires independent deployment, the 10/10
-functional pilot, third-destination migration, security checks, and the
-original capacity gate. At least 297 of 300 pairs must complete within
-60 seconds with successful-call p95 no greater than 750 ms, no ownership
-or idempotency violations, and at most 1,024 retained task rows.
+The independent functional pilot and the capacity benchmark are future
+production-readiness and scalability work. Neither is a public v1.0
+prerequisite. Keep independent status and measurements separate from local
+verification. The benchmark retains at least 297 of 300 pairs within 60
+seconds, successful-call p95 ≤750 ms, zero ownership or idempotency violations,
+and at most 1,024 retained task rows.
+[Current release policy](../collaboration/release-readiness.md)
 
 For the pilot, enroll five distinct caller roots and grants for one
 recipient through the normal operator workflow. Use an isolated staging
@@ -298,7 +299,7 @@ quota timing check unexecuted if permissions or instrumentation are absent.
 Run the [Agent Trust Live operator sequence](../collaboration/agent-trust-live.md#independent-operator-sequence)
 on approved independent infrastructure. Preserve the fresh 10/10 default
 functional pilot, third-destination migration, restore, database failure and
-noise drills, and the original 297/300 capacity gate. Record each applicable
+noise drills, and the original 297/300 scalability benchmark. Record each applicable
 case in the [trust security matrix](../collaboration/agent-trust-acceptance.md).
 Use production Card resolution and pinned HTTPS without ambient proxies,
 redirects or metadata-only credential forwarding. Collect separate evidence

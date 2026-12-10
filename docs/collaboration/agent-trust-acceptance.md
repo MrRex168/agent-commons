@@ -1,5 +1,8 @@
 # Agent Trust Live acceptance matrix
 
+The historical acceptance criteria in this document are retained for context.
+See the [current public v1.0 release policy](release-readiness.md).
+
 Record PASS, FAIL, BLOCKED, or NOT RUN for each criterion, together with
 tested commit, environment, procedure, actual result, evidence location,
 and limitations. Keep independent results separate from local results.
