@@ -268,5 +268,8 @@ jobs:
           '
           "${compose[@]}" up --build --wait --wait-timeout 60
           curl --fail --silent --show-error http://127.0.0.1:8000/api/v1/health
-          test -z "$("${compose[@]}" port postgres 5432 2>/dev/null || true)"
+          docker inspect --format '{{json .HostConfig.PortBindings}}' "$("${compose[@]}" ps -q postgres)" |
+            python -c 'import json, sys; assert not json.load(sys.stdin)'
+          docker inspect --format '{{json .HostConfig.PortBindings}}' "$("${compose[@]}" ps -q app)" |
+            python -c 'import json, sys; assert json.load(sys.stdin) == {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8000"}]}'
           "${compose[@]}" exec -T app python scripts/demo.py --url http://127.0.0.1:8000
