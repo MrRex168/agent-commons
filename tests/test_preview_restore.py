@@ -122,11 +122,14 @@ def get_task(client, node, token, identifier):
 def assert_drained(node):
     with psycopg.connect(_driver_url(node.database)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0031_usage_accounting",
+            "0032_portable_service_fence",
         )
         assert db.execute(
             "SELECT count(*) FROM a2a_tasks WHERE state IN ('submitted', 'working')"
         ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT convalidated FROM pg_constraint WHERE conname = 'ck_task_portable_disabled'"
+        ).fetchone() == (True,)
 
 
 def rehearse_status_cutover(node, grant_id):
