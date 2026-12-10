@@ -4,6 +4,9 @@ Status: **prepared**. A public staging run needs separately authorized
 infrastructure, two operators and new evidence. The loopback demo and CI
 exercise compatibility with the production features under local fixtures.
 
+Start with the [two-operator pilot checklist](operator-pilot.md) for a
+reciprocal exchange and the handoff to migration and capacity acceptance.
+
 ## Topology and security gates
 
 | Boundary | Required setup | Operator evidence |
