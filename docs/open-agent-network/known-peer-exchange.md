@@ -11,6 +11,9 @@ general-purpose messaging protocol.
 
 ## Two operators
 
+A [voluntary peer introduction](peer-introductions.md) can supply the URL
+and expected root for a peer you have not resolved before.
+
 1. Each operator creates its own identity, stores its own keys, and
    publishes a signed HTTPS Card with the compatible typed skill. Exchange
    the Card URLs and expected sovereign fingerprints through a trusted
@@ -65,7 +68,8 @@ python -m scripts.agent_peer_exchange_live > peer-exchange-evidence.json
 ```
 
 Atlas and Nova use separate service processes, PostgreSQL databases,
-credentials and HTTPS origins. Atlas discovers Nova and submits over
+credentials and HTTPS origins. They exchange public introductions and resolve each
+other with the expected sovereign root. Atlas discovers Nova and submits over
 native 1.0. Nova restarts before execution, and Atlas recovers the original
 reservation by replaying it. Nova independently discovers Atlas and
 sends over 0.3. Both replies are checked against expected typed results.

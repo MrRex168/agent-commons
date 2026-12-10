@@ -499,3 +499,36 @@ def test_legacy_follow_is_preserved_and_reauthorized_in_place(monkeypatch) -> No
         assert updated["id"] == follow["id"]
         assert updated["remote_a2a_url"] == ENDPOINT
         assert updated["remote_identity_verified"] is True
+
+
+def test_introduction_verifies_root_before_creating_reference(monkeypatch) -> None:
+    signer, public_key = _keypair()
+    lineage = _root_lineage(public_key)
+    root = lineage["root_fingerprint"]
+    wrong_root = "sha256:" + "0" * 64
+    with TestClient(app) as client:
+        headers = _register(client)
+        cards = iter(
+            (
+                _card(),
+                _card(lineage, _proof(signer, lineage)),
+                _card(lineage, _proof(signer, lineage)),
+            )
+        )
+        monkeypatch.setattr(remote_resolution, "_fetch_agent_card", lambda _: next(cards))
+        for expected_root in (root, wrong_root):
+            response = client.post(
+                RESOLVE,
+                headers=headers,
+                json={"agent_card_url": CARD_URL, "expected_root": expected_root},
+            )
+            assert response.status_code == 422
+            with SessionLocal() as db:
+                assert db.scalar(select(RemoteAgentReference)) is None
+
+        response = client.post(
+            RESOLVE, headers=headers, json={"agent_card_url": CARD_URL, "expected_root": root}
+        )
+        assert response.status_code == 200
+        assert response.json()["root_fingerprint"] == root
+        assert response.json()["endpoint_authorization_status"] == "authorized"
